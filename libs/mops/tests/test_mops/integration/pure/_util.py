@@ -1,4 +1,6 @@
+import os
 import subprocess
+import uuid
 from datetime import datetime
 
 from thds.core.log import getLogger
@@ -8,9 +10,11 @@ from ...config import TEST_TMP_URI
 
 logger = getLogger(__name__)
 
-# Session-scoped timestamp so all tests in a session share the same pipeline_id prefix.
-# This avoids creating many nearly-identical pipeline IDs when running multiple tests.
-_SESSION_TIMESTAMP = datetime.utcnow().strftime("%Y-%m-%dT%H%M%S")
+# Subprocess shims inherit this value so nested calls stay in the same test session.
+_SESSION_ID = os.environ.setdefault(
+    "THDS_MOPS_TEST_SESSION_ID",
+    f"{datetime.utcnow().strftime('%Y-%m-%dT%H%M%S')}-{uuid.uuid4().hex}",
+)
 
 
 def _subprocess_remote(args_list):
@@ -28,7 +32,7 @@ def clear_cache():
 
 def _adls_shim_with_pipeline_id(func):
     """Wrap use_runner with a default pipeline_id for test identification."""
-    pipeline_id = f"mops-test/{_SESSION_TIMESTAMP}"
+    pipeline_id = f"mops-test/{_SESSION_ID}"
     return pipeline_id_mask(pipeline_id)(use_runner(runner)(func))
 
 

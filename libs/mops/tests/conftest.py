@@ -1,3 +1,6 @@
+from collections import abc
+from pathlib import Path
+
 import pytest
 
 from .test_mops import config as internal_config
@@ -5,9 +8,10 @@ from .test_mops import config as internal_config
 pytest_plugins = ["pytester"]
 
 
-def pytest_collection_modifyitems(items):
+def pytest_collection_modifyitems(items: abc.Iterable[pytest.Item]) -> None:
     for item in items:
-        item.add_marker(pytest.mark.integration)
+        if item.path.is_relative_to(Path(__file__).parent / "test_mops" / "integration"):
+            item.add_marker(pytest.mark.integration)
 
 
 def pytest_addoption(parser):

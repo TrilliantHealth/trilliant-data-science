@@ -120,5 +120,5 @@ unannotated-return = "ignore"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-v -s -p no:pytest-mops"
+addopts = "-v -s -p no:pytest-mops -m 'not integration and not pyspark'"
 markers = ["integration"]

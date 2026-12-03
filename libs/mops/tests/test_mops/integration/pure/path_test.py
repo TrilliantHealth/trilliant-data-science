@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import pytest
@@ -49,14 +50,11 @@ def _write_foo_into_path(pth: Path) -> Path:
     return pth
 
 
-def test_that_relative_path_does_not_error_if_not_file():
-    # relative paths that don't exist or aren't files are serialized as relative paths
-    try:
-        not_a_file = Path("not-a-file")
-        assert not not_a_file.is_absolute()
-        not_a_file.unlink(missing_ok=True)
-        out_pth = _write_foo_into_path(not_a_file)
-        assert not_a_file.exists()  # we did actually write to this file!
-        assert out_pth.read_text() == "foo"
-    finally:
-        not_a_file.unlink()
+def test_that_relative_path_does_not_error_if_not_file(tmp_path: Path) -> None:
+    # Relative paths that don't exist or aren't files are serialized as relative paths.
+    not_a_file = Path(os.path.relpath(tmp_path / "not-a-file"))
+    assert not not_a_file.is_absolute()
+    assert not not_a_file.exists()
+    out_pth = _write_foo_into_path(not_a_file)
+    assert not_a_file.exists()
+    assert out_pth.read_text() == "foo"
