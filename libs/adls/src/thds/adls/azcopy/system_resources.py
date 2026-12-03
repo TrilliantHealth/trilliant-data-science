@@ -3,6 +3,7 @@ import contextlib
 import os
 import subprocess
 import threading
+import typing as ty
 
 from thds.core import cache, config, cpus, log
 
@@ -10,22 +11,29 @@ MAX_PROCESSES = config.item("max_processes", default=None, parse=config.maybe(in
 logger = log.getLogger(__name__)
 
 
-@cache.locking
-def restrict_usage() -> dict:
-    num_cpus = cpus.available_cpu_count()
-
-    env = dict(os.environ)
-    if "AZCOPY_BUFFER_GB" not in os.environ:
+def azcopy_env(environ: ty.Mapping[str, str], num_cpus: int) -> dict[str, str]:
+    """The environment for an azcopy process. Concurrency is left to azcopy's own default
+    unless AZCOPY_CONCURRENCY_VALUE is set.
+    """
+    env = dict(environ)
+    if "AZCOPY_BUFFER_GB" not in environ:
         likely_mem_gb_available = num_cpus * 4  # assume 4 GB per CPU core is available
         # o3 suggested 15% of the total available memory...
         env["AZCOPY_BUFFER_GB"] = str(likely_mem_gb_available * 0.15)
-    if "AZCOPY_CONCURRENCY" not in os.environ:
-        env["AZCOPY_CONCURRENCY"] = str(int(num_cpus * 2))
+    if "AZCOPY_CONCURRENCY_VALUE" not in environ and "AZCOPY_CONCURRENCY" in environ:
+        # azcopy does not read AZCOPY_CONCURRENCY. Earlier versions of this module set it and
+        # documented it, so a caller who set it meant AZCOPY_CONCURRENCY_VALUE.
+        env["AZCOPY_CONCURRENCY_VALUE"] = environ["AZCOPY_CONCURRENCY"]
+    return env
 
+
+@cache.locking
+def restrict_usage() -> dict:
+    env = azcopy_env(os.environ, cpus.available_cpu_count())
     logger.info(
-        "AZCOPY_BUFFER_GB == %s and AZCOPY_CONCURRENCY == %s",
+        "AZCOPY_BUFFER_GB == %s and AZCOPY_CONCURRENCY_VALUE == %s",
         env["AZCOPY_BUFFER_GB"],
-        env["AZCOPY_CONCURRENCY"],
+        env.get("AZCOPY_CONCURRENCY_VALUE", "azcopy's default"),
     )
     return env
 

@@ -1,3 +1,10 @@
+### 4.6.20261201
+
+- `azcopy` reads its concurrency from `AZCOPY_CONCURRENCY_VALUE`, but this library set
+  `AZCOPY_CONCURRENCY`, which `azcopy` ignores, so `azcopy` has always used its own default. The library
+  no longer sets a concurrency, which keeps that default. An `AZCOPY_CONCURRENCY` in the environment is
+  now passed to `azcopy` as `AZCOPY_CONCURRENCY_VALUE`, unless that is already set.
+
 ## 4.6
 
 - Require Python 3.11 or newer.

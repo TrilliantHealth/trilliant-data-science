@@ -61,7 +61,7 @@ also cleaned up one or two interfaces and all their callers.
 
 - For workloads that need to do broadcast joins or very big downloads, prefer sharing that download
   across as many cores a possible (rather than splitting up your map job onto 60 pods on the same node).
-- You may find a need to tweak `AZCOPY_CONCURRENCY` or `AZCOPY_BUFFER_GB` for your particular Docker
+- You may find a need to tweak `AZCOPY_CONCURRENCY_VALUE` or `AZCOPY_BUFFER_GB` for your particular Docker
   image, or even inside a particular function.
 
 ## Next steps
