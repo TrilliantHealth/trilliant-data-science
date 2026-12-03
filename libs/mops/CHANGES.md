@@ -1,3 +1,7 @@
+### 3.36.20261202
+
+- Documented the stable Kubernetes console-run label and annotation.
+
 ## 3.36
 
 - `MopsFuture.execution_kind` reports computed, memo-hit, or shared work, including lease takeovers.

@@ -8,7 +8,9 @@ from kubernetes import client
 
 from .. import narrow
 
+# Stable Pod label key for external selectors; do not rename or remove it.
 RUN_LABEL = "mops.trillianthealth.com/console-run"
+# Stable annotation on Pods and Job Pod templates containing the readable run name.
 RUN_ANNOTATION = "mops.trillianthealth.com/console-run-name"
 
 
