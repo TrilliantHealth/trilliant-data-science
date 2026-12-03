@@ -1,3 +1,9 @@
+### 4.6.20261202
+
+- Downloads that still get a 503 (`ServerBusy`) after the SDK's own retries can start over with backoff.
+  This is off by default: set `THDS_ADLS_CONF_SERVER_BUSY_RETRIES` to the number of extra attempts, and
+  `THDS_ADLS_CONF_SERVER_BUSY_BACKOFF_SECONDS` to change the waits.
+
 ### 4.6.20261201
 
 - `azcopy` reads its concurrency from `AZCOPY_CONCURRENCY_VALUE`, but this library set

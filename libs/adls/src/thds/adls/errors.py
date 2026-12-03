@@ -37,6 +37,11 @@ def is_blob_not_found(exc: Exception) -> bool:
     )
 
 
+def is_server_busy(exc: Exception) -> bool:
+    """Azure Storage answers 503 (`ServerBusy`) when it throttles, as when many clients read one blob at once."""
+    return isinstance(exc, HttpResponseError) and exc.status_code == 503
+
+
 def translate_blob_not_found(hre: HttpResponseError, sa: str, container: str, path: str) -> ty.NoReturn:
     if is_blob_not_found(hre):
         raise BlobNotFoundError(AdlsFqn.of(sa, container, path)) from hre

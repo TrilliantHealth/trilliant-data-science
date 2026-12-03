@@ -33,6 +33,12 @@ UPLOAD_CHUNK_SIZE = config.item("upload_chunk_size", 2**20 * 100, parse=int)  # 
 
 CONNECTION_TIMEOUT = config.item("connection_timeout", 2000, parse=int)  # seconds
 
+# The SDK retries a 503 three times, sleeping about 84 seconds. A download that still gets one starts
+# over this many more times: at once, then after jittered waits of about 1, 3, 7... times this delay.
+# Off by default; set it where many clients read the same blobs at once.
+SERVER_BUSY_RETRIES = config.item("server_busy_retries", 0, parse=int)
+SERVER_BUSY_BACKOFF_SECONDS = config.item("server_busy_backoff_seconds", 15.0, parse=float)
+
 # below are for SAS tokens
 _SAS_EXPIRY_DEFAULT = 900  # seconds
 # 15 minutes seems like a decent default for the time it would take to complete a SAS requiring operation

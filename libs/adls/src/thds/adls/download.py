@@ -19,7 +19,7 @@ from azure.storage.filedatalake import DataLakeFileClient, FileProperties, FileS
 from thds.core import fretry, hash_cache, hashing, log, scope, tmp
 from thds.core.types import StrOrPath
 
-from . import azcopy, errors, etag, hashes
+from . import azcopy, conf, errors, etag, hashes
 from ._progress import report_download_progress
 from .file_lock import file_lock
 from .fqn import AdlsFqn
@@ -338,6 +338,10 @@ def _excs_to_retry() -> ty.Callable[[Exception], bool]:
     )
 
 
+def _server_busy_backoff() -> ty.Iterator[float]:
+    return fretry.expo(retries=conf.SERVER_BUSY_RETRIES(), delay=conf.SERVER_BUSY_BACKOFF_SECONDS())()
+
+
 def _log_nonfatal_hash_error_exc(exc: Exception, url: str) -> None:
     """Azure exceptions are very noisy."""
     msg = "Unable to set hash for %s: %s"
@@ -350,6 +354,7 @@ def _log_nonfatal_hash_error_exc(exc: Exception, url: str) -> None:
     log(msg, url, extra_txt)
 
 
+@fretry.retry_sleep(errors.is_server_busy, _server_busy_backoff)
 @_dl_scope.bound
 @fretry.retry_regular(fretry.is_exc(errors.ContentLengthMismatchError), fretry.n_times(2))
 def download_or_use_verified(
@@ -408,6 +413,7 @@ def download_or_use_verified(
 _async_dl_scope = scope.AsyncScope("adls.download.async")
 
 
+@fretry.retry_sleep_async(errors.is_server_busy, _server_busy_backoff)
 @_dl_scope.bound
 @_async_dl_scope.async_bound
 @fretry.retry_regular_async(
