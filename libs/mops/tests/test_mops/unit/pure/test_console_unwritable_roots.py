@@ -87,14 +87,18 @@ def test_a_refused_root_is_written_to_once(tmp_path, monkeypatch, caplog):
     memo_uri = f"file://{tmp_path}/{_MEMO_URI_SUFFIX}"
     root = f"file://{tmp_path}/mops/console/{_RUN}"
 
+    def refusal_warnings() -> list[str]:
+        return [r.levelname for r in caplog.records if "refused" in r.getMessage()]
+
     for _ in range(3):
         upload.start(memo_uri, _RUN)
-        assert _eventually(lambda: refusals.refused(root))
+        # the root is marked refused just before the warning is logged, on the uploading thread
+        assert _eventually(lambda: refusals.refused(root) and bool(refusal_warnings()))
         upload.add_to(root, [{"event": "invoked", "at": "2026-09-30T12:00:00+00:00"}])
         upload.flush()
 
     assert len(attempts) == 1
-    assert [r.levelname for r in caplog.records if "refused" in r.getMessage()] == ["WARNING"]
+    assert refusal_warnings() == ["WARNING"]
 
 
 def test_a_refused_root_leaves_the_others_publishing(tmp_path, monkeypatch):
