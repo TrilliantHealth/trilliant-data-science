@@ -1,3 +1,8 @@
+### 3.36.20261203
+
+- A failed Job whose pod reports a container as OOM-killed now raises `K8sJobOOMKilledError`, a subclass
+  of `K8sJobFailedError` whose message names the container and its memory limit, if it has one.
+
 ### 3.36.20261202
 
 - Documented the stable Kubernetes console-run label and annotation.

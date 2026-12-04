@@ -7,7 +7,8 @@ from kubernetes import client
 from thds.core import futures, log
 from thds.termtool.colorize import colorized
 
-from . import config, counts, uncertain_future
+from . import config, counts, job_failure, uncertain_future
+from .job_failure import K8sJobFailedError
 from .jobs import (
     delete_job,
     get_job,
@@ -43,10 +44,6 @@ def _check_newly_finished(job_name: str, target: K8sTarget) -> str:
 
     launched = counts.LAUNCH_COUNT.value
     return f"- ({launched - counts.inc(counts.FINISH_COUNT)} unfinished of {launched})"
-
-
-class K8sJobFailedError(Exception):
-    """Raised by `launch` when a Job is seen to terminate in a Failed state."""
 
 
 def _check_job_before_timeout(
@@ -89,8 +86,9 @@ def _check_job_before_timeout(
                     f"Job {job_name} was not seen by watch but EXISTS and FAILED in k8s "
                     f"(JOB_SEEN={job_seen}, stale_for={time_since_last_seen:.1f}s)"
                 )
-                raise K8sJobFailedError(
-                    f"Job {job_name} failed (found via backup fetch): {fetched.status}"
+                raise job_failure.job_failed_error(
+                    f"Job {job_name} failed (found via backup fetch): {fetched.status}",
+                    job_failure.job_pods(job_name, target),
                 )
 
             # Job exists and is still running - the watch just isn't giving us updates,
@@ -239,7 +237,10 @@ def make_job_completion_future(
 
             if newly_failed:
                 logger.error(FAILED(f"Job {job_name} Failed! {newly_failed}"))
-            raise K8sJobFailedError(f"Job {job_name} has failed with status: {job.status}")
+            raise job_failure.job_failed_error(
+                f"Job {job_name} has failed with status: {job.status}",
+                job_failure.job_pods(job_name, target),
+            )
 
         return uncertain_future.NotYetDone()  # job is still in progress
 

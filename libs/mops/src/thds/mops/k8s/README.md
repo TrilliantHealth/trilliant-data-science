@@ -28,8 +28,10 @@ launch(
 )
 
 # `launch` returns None on success; raises K8sJobFailedError if the
-# Job enters a Failed state.  Does not suppress exceptions
-# encountered during Job creation or while waiting for the Job to finish.
+# Job enters a Failed state, or its subclass K8sJobOOMKilledError if
+# Kubernetes reports a container in the Job's pod as OOM-killed.  Does not
+# suppress exceptions encountered during Job creation or while waiting for
+# the Job to finish.
 ```
 
 ### Node narrowing
