@@ -73,22 +73,29 @@ def _failfast_parallel(thunks: ty.Iterable[ty.Callable[[], R]]) -> ty.Iterator[R
     )
 
 
-@_retry_listing
-def _direct_children(fqn: AdlsFqn) -> tuple[set[str], set[str]]:
-    """Materialize (subdirs, files) directly under fqn. Retryable + guarded: the
-    get_paths walk is consumed into sets here (so a transient drop retries this
-    one directory's listing rather than escaping a half-consumed generator) while
-    holding an in-flight slot."""
+class DirectChildren(ty.NamedTuple):
+    """Paths relative to the container."""
 
-    def _walk() -> tuple[set[str], set[str]]:
-        subdirs: set[str] = set()
-        files: set[str] = set()
+    subdirs: set[str]
+    files: set[str]
+
+
+@_retry_listing
+def direct_children(fqn: AdlsFqn) -> DirectChildren:
+    """The directories and files directly under `fqn`, without listing deeper. Retries a dropped
+    connection and counts against `MAX_INFLIGHT_LISTING_REQUESTS`. Raises
+    `azure.core.exceptions.ResourceNotFoundError` when `fqn` does not exist."""
+
+    # The listing is consumed into sets here, so a transient drop retries this one directory's
+    # listing rather than escaping a half-consumed generator.
+    def _walk() -> DirectChildren:
+        children = DirectChildren(set(), set())
         for child in global_client.get_global_fs_client(fqn.sa, fqn.container).get_paths(
             path=fqn.path, recursive=False
         ):
-            (subdirs if child.is_directory else files).add(child.name)
+            (children.subdirs if child.is_directory else children.files).add(child.name)
 
-        return subdirs, files
+        return children
 
     return _guarded(_walk)
 
@@ -132,7 +139,7 @@ def multilayer_yield_blob_properties(fqn: AdlsFqn, layers: int = 1) -> ty.Iterat
     # you cannot limit recursion depth using the container client, so to speed things up
     # we use the file system client to get the direct children, and then use the container client
     # to list within each final subdir
-    subdirs, files = _direct_children(fqn)
+    subdirs, files = direct_children(fqn)
 
     blob_container_client = global_client.get_global_blob_container_client(fqn.sa, fqn.container)
 

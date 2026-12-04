@@ -1,3 +1,8 @@
+## 4.7
+
+- `list_fast.direct_children` lists the directories and files directly under a path, with the retries and
+  the in-flight limit of the other `list_fast` listings.
+
 ### 4.6.20261202
 
 - Downloads that still get a 503 (`ServerBusy`) after the SDK's own retries can start over with backoff.
