@@ -160,9 +160,16 @@ def failfast_with_len(thunks: ty.Sequence[ty.Callable[[], R]], *, named: str = "
 
 
 def xf_mapping(
-    thunks: ty.Mapping[H, ty.Callable[[], R]], named: str = ""
+    thunks: ty.Mapping[H, ty.Callable[[], R]],
+    named: str = "",
+    *,
+    executor_cm: ty.Optional[ty.ContextManager[concurrent.futures.Executor]] = None,
 ) -> ty.Iterator[ty.Tuple[H, R]]:
-    return failfast(yield_all(IteratorWithLen(len(thunks), thunks.items()), named=named))
+    """Each thunk's result with its key, in completion order; raises on the first failure. Without
+    `executor_cm`, `yield_all` sizes a thread pool to the mapping, so pass one to bound the parallelism."""
+    return failfast(
+        yield_all(IteratorWithLen(len(thunks), thunks.items()), executor_cm=executor_cm, named=named)
+    )
 
 
 def create_keys(iterable: ty.Iterable[R]) -> ty.Iterator[ty.Tuple[str, R]]:

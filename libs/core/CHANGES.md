@@ -1,3 +1,13 @@
+### 1.59.20261201
+
+- `partition.derive_partition_min_max` partitions a range of one value, rather than failing an assertion:
+  the first partition gets the value and any others are empty.
+
+### 1.59.20261130
+
+- New: `parallel.xf_mapping` takes `executor_cm`, as `yield_all` and `yield_results` do, to bound how
+  many of a mapping's thunks run at once instead of one thread per thunk.
+
 ### 1.59.20261120
 
 - Fixed: a `ConfigItem` is added to its registry only after it is fully built, so a thread reading the

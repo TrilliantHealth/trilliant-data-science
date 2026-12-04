@@ -1,5 +1,5 @@
 def _divide_range(a: int, b: int, *, by: int) -> tuple[int, int]:
-    assert a < b
+    assert a <= b
     range_cardinality = b - a + 1
     q, r = divmod(range_cardinality, by)
     return q, r
