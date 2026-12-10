@@ -1,3 +1,10 @@
+### 0.15.1
+
+- Fix the CLI failing on Python 3.14, where the `data_diff` module alias was shadowed by a method of the
+  same name.
+- `schema-diff` and `data-diff` print "There is no <schema path> at <ref> to compare against." and exit
+  with success when the base ref has no schema, instead of failing.
+
 ## 0.15.0
 
 - Require Python 3.11 or newer.

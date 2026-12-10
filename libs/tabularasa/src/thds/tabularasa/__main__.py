@@ -27,6 +27,7 @@ from typing import (
 import networkx as nx
 
 from thds.core import link, parallel
+from thds.tabularasa import git_util
 from thds.tabularasa.data_dependencies.adls import (
     ADLSFileIntegrityError,
     ADLSFileSystem,
@@ -34,7 +35,7 @@ from thds.tabularasa.data_dependencies.adls import (
     sync_adls_data,
 )
 from thds.tabularasa.data_dependencies.build import ReferenceDataBuildCommand, populate_sqlite_db
-from thds.tabularasa.diff import data as data_diff
+from thds.tabularasa.diff import data as diff_data
 from thds.tabularasa.diff import pks
 from thds.tabularasa.diff import schema as schema_diff
 from thds.tabularasa.diff import summary as diff_summary
@@ -246,7 +247,7 @@ def print_schema_diff_summary(
 
 
 def print_data_diff_summaries(
-    data_diffs: Iterator[Tuple[metaschema.Identifier, data_diff.DataFrameDiff]],
+    data_diffs: Iterator[Tuple[metaschema.Identifier, diff_data.DataFrameDiff]],
     *,
     exit_code: bool = False,
     verbose: bool = False,
@@ -1081,10 +1082,16 @@ class ReferenceDataManager:
         :return: a `SchemaDiff` object representing the differences between the two schemas
         """
 
-        if base_schema_path is None:
-            base_schema = load_schema(self.package, self.schema_path, git_ref=base_ref)
-        else:
-            base_schema = load_schema(None, base_schema_path, git_ref=base_ref)
+        try:
+            if base_schema_path is None:
+                base_schema = load_schema(self.package, self.schema_path, git_ref=base_ref)
+            else:
+                base_schema = load_schema(None, base_schema_path, git_ref=base_ref)
+        except git_util.MissingBlobError as missing:
+            # The base ref has no schema yet (a project's first schema), so there is nothing to
+            # compare. That is not a failure: print the reason and diff the schema against itself.
+            print(missing)
+            base_schema = copy(self.schema)
 
         if tables is None and include_transient:
             this_schema = self.schema
@@ -1107,7 +1114,7 @@ class ReferenceDataManager:
         *,
         base_schema_path: Optional[str] = None,
         debug: bool = False,
-    ) -> Iterator[Tuple[metaschema.Identifier, data_diff.DataFrameDiff]]:
+    ) -> Iterator[Tuple[metaschema.Identifier, diff_data.DataFrameDiff]]:
         """Compute a diff between the current version-controlled data and the version-controlled data
         present at a historical point in time.
 
@@ -1147,7 +1154,7 @@ class ReferenceDataManager:
             if (table_diff_ := pks.data_diffable(table_diff, self.logger)) is not None:
                 # ^ not None vs simple falsy check here because table diffs define __bool__ which might be false if
                 # there's no schema change - but in those cases, the data is surely diffable!
-                d_diff = data_diff.DataFrameDiff.from_tables(
+                d_diff = diff_data.DataFrameDiff.from_tables(
                     table_diff_.before, table_diff_.after, before_blob_store, after_blob_store
                 )
                 if debug and d_diff:

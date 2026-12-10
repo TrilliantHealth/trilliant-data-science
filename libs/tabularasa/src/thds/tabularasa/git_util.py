@@ -28,10 +28,21 @@ def _subcap(cmd: list, **kwargs) -> ty.Iterator:
         subprocess.run(cmd, check=True)
 
 
+class MissingBlobError(FileNotFoundError):
+    """A file does not exist at a git ref."""
+
+
 def blob_contents(path: StrOrPath, ref: str) -> bytes:
     """Read the text contents of a specific file (relative to the repo root) at a specific git ref.
-    Note that git *requires* the paths given here to be relative to the repo root"""
-    cmd = ["git", "show", f"{ref}:{relative_to_root(path)}"]
+    Note that git *requires* the paths given here to be relative to the repo root.
+
+    :raises MissingBlobError: if the file does not exist at the ref"""
+    relative = relative_to_root(path)
+    cmd = ["git", "show", f"{ref}:{relative}"]
+    if subprocess.run(
+        ["git", "cat-file", "-e", f"{ref}:{relative}"], stderr=subprocess.DEVNULL
+    ).returncode:
+        raise MissingBlobError(f"There is no {relative} at {ref} to compare against.")
     with _subcap(cmd):
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True)
     return proc.stdout
