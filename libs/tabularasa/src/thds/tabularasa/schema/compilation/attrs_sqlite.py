@@ -22,17 +22,12 @@ LINE_WIDTH = 88
 
 COLUMN_LINESEP = ",\n                  "
 
-ATTRS_CLASS_LOADER_TEMPLATE = """class {class_name}Loader:
-
-    def __init__(self, db: util.%s):
-        self._db = db
-        self._record = util.%s({class_name})
+ATTRS_CLASS_LOADER_TEMPLATE = """class {class_name}Loader(util.%s[{class_name}]):
+    _table = "{table_name}"
+    _record_type = {class_name}
 
     {accessors}
-""" % (
-    thds.tabularasa.loaders.util.AttrsSQLiteDatabase.__name__,
-    thds.tabularasa.loaders.sqlite_util.sqlite_constructor_for_record_type.__name__,
-)
+""" % (thds.tabularasa.loaders.sqlite_util.AttrsSQLiteTableLoader.__name__,)
 
 ATTRS_INDEX_ACCESSOR_TEMPLATE = """
     def {method_name}(self, {typed_args}) -> typing.{return_type}[{class_name}]:
@@ -124,6 +119,7 @@ def render_attrs_loader_schema(table: metaschema.Table, build_options: metaschem
     accessors = "".join(accessor_defs).strip()
     return ATTRS_CLASS_LOADER_TEMPLATE.format(
         class_name=table.class_name,
+        table_name=table.snake_case_name,
         accessors=accessors,
     )
 

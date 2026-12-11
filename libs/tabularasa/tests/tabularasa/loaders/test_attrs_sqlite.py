@@ -18,6 +18,10 @@ def test_attrs_sqlite_loader(test_case_with_attrs_sqlite_module: ReferenceDataTe
             assert loader is not None
             tuples = test_case.tuples[table.name]
 
+            all_records = list(loader.iterate())
+            assert len(all_records) == len(tuples)
+            assert all(attrs_class(*tup) in all_records for tup in tuples)
+
             # check the round trip from ground truth tuple PK values through query and back to tuple
             if table.primary_key:
                 # find indexes of columns corresponding to PK

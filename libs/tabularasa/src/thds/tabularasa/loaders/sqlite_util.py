@@ -344,6 +344,26 @@ class AttrsSQLiteDatabase:
             yield clazz(*row)
 
 
+class AttrsSQLiteTableLoader(ty.Generic[Record]):
+    """Base class of the per-table loaders that `tabularasa` generates. A generated subclass sets
+    `_table` and `_record_type` in its class body, and its generated keyed lookups read that same table
+    and columns."""
+
+    _table: ty.ClassVar[str]
+    _record_type: Type[Record]
+
+    def __init__(self, db: AttrsSQLiteDatabase):
+        self._db = db
+        self._record = sqlite_constructor_for_record_type(self._record_type)
+
+    def iterate(self) -> ty.Iterator[Record]:
+        """Every row of the table, read lazily and uncached, like `sqlite_bulk_query`."""
+        columns = ", ".join(field.name for field in attr.fields(self._record_type))
+        return self._db.sqlite_bulk_query(
+            self._record, f"SELECT {columns} FROM {self._table}", (), single_col=True
+        )
+
+
 # SQL pre/post processing
 
 
