@@ -1,4 +1,5 @@
 import collections
+import concurrent.futures
 import threading
 import time
 import typing as ty
@@ -6,6 +7,7 @@ import typing as ty
 import pytest
 
 from thds.mops.k8s.uncertain_future import (
+    NotYetDone,
     UncertainFuturesTracker,
     _FutureInterpretationShim,
     _FuturesState,
@@ -19,14 +21,14 @@ class SignalingODict(collections.OrderedDict):
         super().update(initial)
         self.snapshot_ready = snapshot_ready
 
-    def values(self):  # type: ignore[pyrefly:bad-override]  # legacy
+    def items(self):  # type: ignore[pyrefly:bad-override]  # legacy
         # Signal after we've yielded at least one item, so we're actively iterating
-        for i, val in enumerate(super().values()):
+        for i, item in enumerate(super().items()):
             if i == 1:  # Signal after the second item
                 self.snapshot_ready.set()
                 # Give the worker thread a tiny window to start mutating
                 time.sleep(0.001)
-            yield val
+            yield item
 
 
 @pytest.mark.timeout(3)
@@ -123,3 +125,107 @@ def test_interpret_tolerates_concurrent_resolution():
     t.join(timeout=2.0)
     assert result is shim
     assert shim.future.result() == 99
+
+
+def test_gc_stale_asks_a_still_pending_key_again_only_after_another_stale_period():
+    asked = list[float]()
+
+    def _still_running(r_0: ty.Any, last_seen: float) -> ty.Any:
+        asked.append(last_seen)
+        return NotYetDone()
+
+    tracker = UncertainFuturesTracker[str, ty.Any](allowed_stale_seconds=60.0)
+    tracker.create("job-a", _still_running)
+    with tracker._lock:
+        tracker._keyed_futures_state["job-a"].last_seen_at = official_timer() - 61.0
+
+    assert tracker.gc_stale() == []
+    assert tracker.gc_stale() == []
+    assert len(asked) == 1
+
+
+def _stale_tracker_with_paused_check(
+    keys: ty.Sequence[str],
+) -> tuple[UncertainFuturesTracker[str, ty.Any], threading.Event, threading.Event, list[str]]:
+    checking, resume, asked = threading.Event(), threading.Event(), list[str]()
+
+    def _times_out_when_stale(key: str) -> ty.Callable[[ty.Any, float], ty.Any]:
+        def interpret(r_0: ty.Any, last_seen: float) -> ty.Any:
+            if r_0 is not None:
+                return NotYetDone()
+
+            asked.append(key)
+            if key == keys[0]:
+                checking.set()
+                resume.wait(timeout=5)
+            raise TimeoutError(f"{key} was never seen")
+
+        return interpret
+
+    tracker = UncertainFuturesTracker[str, ty.Any](allowed_stale_seconds=60.0)
+    for key in keys:
+        tracker.create(key, _times_out_when_stale(key))
+    with tracker._lock:
+        for state in tracker._keyed_futures_state.values():
+            state.last_seen_at -= 61.0
+    return tracker, checking, resume, asked
+
+
+def _sweep_in_background(tracker: UncertainFuturesTracker[str, ty.Any]) -> concurrent.futures.Future:
+    return concurrent.futures.ThreadPoolExecutor(max_workers=1).submit(tracker.gc_stale)
+
+
+def test_a_stale_decision_is_discarded_when_the_watch_sees_the_key_during_it():
+    tracker, checking, resume, _ = _stale_tracker_with_paused_check(["job-a"])
+    future = tracker._keyed_futures_state["job-a"]
+    (futshim,) = future.futshims
+    sweep = _sweep_in_background(tracker)
+    assert checking.wait(timeout=5)
+
+    tracker.update("job-a", "running")
+    resume.set()
+
+    assert sweep.result(timeout=5) == []
+    assert not futshim.future.done()
+
+
+def test_a_key_refreshed_during_the_sweep_does_not_stop_it_before_later_stale_keys():
+    tracker, checking, resume, asked = _stale_tracker_with_paused_check(["job-a", "job-b", "job-c"])
+    sweep = _sweep_in_background(tracker)
+    assert checking.wait(timeout=5)
+
+    tracker.update("job-b", "running")
+    resume.set()
+
+    assert [key for key, _ in sweep.result(timeout=5)] == ["job-a", "job-c"]
+    assert asked == ["job-a", "job-c"]
+
+
+def test_gc_stale_drops_a_canceled_future_without_asking_its_interpreter():
+    asked = list[ty.Any]()
+    tracker = UncertainFuturesTracker[str, ty.Any](allowed_stale_seconds=60.0)
+    tracker.create("job-a", lambda r_0, last_seen: asked.append(r_0) or NotYetDone())
+    (futshim,) = tracker._keyed_futures_state["job-a"].futshims
+    futshim.future.cancel()
+    with tracker._lock:
+        tracker._keyed_futures_state["job-a"].last_seen_at -= 61.0
+
+    assert tracker.gc_stale() == []
+    assert asked == []
+    assert not tracker.has_active_futures()
+
+
+def test_gc_stale_drops_a_future_settled_elsewhere_while_its_interpreter_ran():
+    tracker = UncertainFuturesTracker[str, ty.Any](allowed_stale_seconds=60.0)
+
+    def _canceled_while_reading(r_0: ty.Any, last_seen: float) -> NotYetDone:
+        futshim.future.cancel()
+        return NotYetDone()
+
+    tracker.create("job-a", _canceled_while_reading)
+    (futshim,) = tracker._keyed_futures_state["job-a"].futshims
+    with tracker._lock:
+        tracker._keyed_futures_state["job-a"].last_seen_at -= 61.0
+
+    assert tracker.gc_stale() == []
+    assert not tracker.has_active_futures()

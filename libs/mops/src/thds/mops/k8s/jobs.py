@@ -1,9 +1,11 @@
 import typing as ty
 from datetime import datetime, timezone
 
+import kubernetes.config
+import urllib3.exceptions
 from kubernetes import client
 
-from . import auth, narrow
+from . import auth, config, narrow
 from ._shared import logger
 from .retry import k8s_sdk_retry
 from .target import K8sTarget, resolve_target
@@ -37,6 +39,43 @@ def job_source() -> WatchingObjectSource[client.models.V1Job]:
 
 def get_job(job_name: str, target: ty.Optional[K8sTarget] = None) -> ty.Optional[client.models.V1Job]:
     return _JOB_SOURCE.get(job_name, target=target)
+
+
+class EmptyJobReadError(Exception):
+    pass
+
+
+READ_ERRORS = (
+    client.exceptions.ApiException,
+    urllib3.exceptions.HTTPError,
+    kubernetes.config.ConfigException,
+    EmptyJobReadError,
+)
+
+
+@k8s_sdk_retry(max_retries=2)
+def read_job(job_name: str, target: K8sTarget | None = None) -> client.models.V1Job | None:
+    """Bypasses the watch cache. None only for a 404; raises one of READ_ERRORS otherwise."""
+    target = target or resolve_target()
+    try:
+        job = _batch_api(target).read_namespaced_job(
+            namespace=target.namespace,
+            name=job_name,
+            _request_timeout=(
+                config.k8s_watch_connection_timeout_seconds(),
+                config.k8s_watch_read_timeout_seconds(),
+            ),
+        )
+    except client.exceptions.ApiException as e:
+        if e.status == 404:
+            return None
+
+        raise
+
+    if job is None:
+        raise EmptyJobReadError(f"Reading Job {job_name} returned success with no Job")
+
+    return job
 
 
 def job_was_deleted(job_name: str, target: ty.Optional[K8sTarget] = None) -> bool:

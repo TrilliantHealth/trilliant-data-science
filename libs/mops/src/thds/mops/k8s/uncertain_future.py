@@ -44,6 +44,26 @@ class _FutureInterpretationShim(ty.Generic[R_0, R]):
     def __hash__(self) -> int:
         return hash(self._id)
 
+    def _settle(self, settle: ty.Callable[[ty.Any], None], value: ty.Any) -> bool:
+        try:
+            settle(value)
+            return True
+        except InvalidStateError:
+            return False  # lost the race between check and set - resolved concurrently
+
+    def decide(self, r_0: ty.Optional[R_0], last_seen_at: float) -> ty.Optional[ty.Callable[[], bool]]:
+        """None while the Future is still in progress. Otherwise a function that settles the
+        Future with the decision and returns False if something else settled it first."""
+        try:
+            interpretation = self._interpreter(r_0, last_seen_at)
+        except Exception as e:
+            return lambda error=e: self._settle(self.future.set_exception, error)
+
+        if isinstance(interpretation, NotYetDone):
+            return None
+
+        return lambda: self._settle(self.future.set_result, interpretation)
+
     def interpret(self, r_0: ty.Optional[R_0], last_seen_at: float) -> ty.Optional[Self]:
         """First and foremost - this _must_ be treated as an object that the creator
         is ultimately responsible for calling on a semi-regular basis. It represents a
@@ -55,17 +75,11 @@ class _FutureInterpretationShim(ty.Generic[R_0, R]):
         if self.future.done():
             return self  # already resolved by another code path (e.g. batch submit vs k8s watch race)
 
-        try:
-            interpretation = self._interpreter(r_0, last_seen_at)
-            if isinstance(interpretation, NotYetDone):
-                return None  # do nothing and do not unregister - the status is still in progress.
+        settle = self.decide(r_0, last_seen_at)
+        if settle is None:
+            return None  # do nothing and do not unregister - the status is still in progress.
 
-            self.future.set_result(interpretation)  # resolved successfully!
-        except InvalidStateError:
-            return self  # lost the race between check and set — future was resolved concurrently
-        except Exception as e:
-            self.future.set_exception(e)
-
+        settle()
         return self
 
 
@@ -78,6 +92,8 @@ class _FuturesState(ty.Generic[R_0]):
 
     futshims: set[_FutureInterpretationShim[R_0, ty.Any]]
     last_seen_at: float
+    last_checked_at: float = 0.0
+    # when gc_stale last asked the interpreters about this key without new information.
 
 
 def official_timer() -> float:
@@ -92,8 +108,8 @@ class UncertainFuturesTracker(ty.Generic[K, R_0]):
     A good example would be a Kubernetes object that we are watching - we may _think_ that a Job will be created,
     but there are race conditions galore in terms of actually looking for that object.
 
-    However, if we _do_ see it at a some point, then we can interpret future 'missingness'
-    as a tentative success.
+    Silence about an object we have seen is not evidence that it is gone; the interpreter
+    decides what silence means, given the last seen time.
 
     The danger with this uncertainty is that Futures represent implicit deadlocks - if we
     never resolve the Future, then a caller may be waiting for it forever. Therefore, we
@@ -126,17 +142,21 @@ class UncertainFuturesTracker(ty.Generic[K, R_0]):
 
     def _interpret_event(self, fut_state: _FuturesState[R_0], r_0: ty.Optional[R_0]) -> None:
         """Interpret an event for all futures associated with a given state."""
+        with self._lock:
+            futshims = list(fut_state.futshims)
+            # the watch thread and the stale sweep may interpret the same key at once.
         for future_shim_that_is_done in core.parallel.yield_results(
             [
                 core.thunks.thunking(futshim.interpret)(r_0, fut_state.last_seen_at)
-                for futshim in fut_state.futshims
+                for futshim in futshims
             ],
             progress_logger=core.log.getLogger(__name__).debug,
             named="UncertainFuturesTracker.update",
         ):
             if future_shim_that_is_done is not None:
                 # the Future is done, so we can remove it from the list of Futures.
-                fut_state.futshims.discard(future_shim_that_is_done)
+                with self._lock:
+                    fut_state.futshims.discard(future_shim_that_is_done)
 
     def update(self, key: ty.Optional[K], r_0: ty.Optional[R_0]) -> None:
         """Update the keyed Futures based on their interpreters.
@@ -166,22 +186,71 @@ class UncertainFuturesTracker(ty.Generic[K, R_0]):
         with self._lock:
             return any(fs.futshims for fs in self._keyed_futures_state.values())
 
-    def gc_stale(self) -> None:
+    def _decide_stale(self, key: K, last_seen_at: float, now: float) -> bool:
+        """True if a decision made without new information settled at least one Future.
+
+        The interpreters run outside the lock. Their decisions are discarded if the watch
+        saw the key while they ran, since that event was interpreted with fresher news.
+        """
+        with self._lock:
+            state = self._keyed_futures_state[key]
+            state.futshims.difference_update([f for f in state.futshims if f.future.done()])
+            # settled elsewhere, e.g. canceled by the caller.
+            if (
+                state.last_seen_at != last_seen_at
+                or not state.futshims
+                or now <= state.last_checked_at + self._check_stale_seconds
+            ):
+                return False
+
+            futshims = list(state.futshims)
+
+        decisions = [
+            (futshim, settle)
+            for futshim, settle in core.parallel.yield_results(
+                [
+                    core.thunks.thunking(lambda f: (f, f.decide(None, last_seen_at)))(futshim)
+                    for futshim in futshims
+                ],
+                progress_logger=core.log.getLogger(__name__).debug,
+                named="UncertainFuturesTracker.gc_stale",
+            )
+            if settle is not None
+        ]
+        with self._lock:
+            state.last_checked_at = official_timer()
+            state.futshims.difference_update([f for f in futshims if f.future.done()])
+            if state.last_seen_at != last_seen_at:
+                return False
+
+            claimed = [settle for futshim, settle in decisions if futshim in state.futshims]
+            state.futshims.difference_update(futshim for futshim, _ in decisions)
+
+        return any([settle() for settle in claimed])
+        # settle outside the lock, because settling runs the Future's done-callbacks.
+
+    def gc_stale(self) -> list[tuple[K, float]]:
         """Garbage collect any Futures that haven't been updated in a while.
 
         Call this periodically (e.g., every 30 seconds) rather than on every update.
         Futures are ordered by last_seen_at, so we stop checking once we hit a non-stale one.
+        A stale key is asked again only once another stale period has passed since it was
+        last asked, because an interpreter may make a slow API call to decide. Run one
+        sweep at a time.
+
+        Returns (key, last_seen_at) for each key that had Futures resolved by this pass.
         """
         with self._lock:
-            safe_futures = list(self._keyed_futures_state.values())
-            # this avoids holding the lock, but also avoids RuntimeError: OrderedDict mutated during iteration
+            snapshot = [(key, state.last_seen_at) for key, state in self._keyed_futures_state.items()]
         now = official_timer()
-        for futs_state in safe_futures:
-            if now > futs_state.last_seen_at + self._check_stale_seconds:
-                self._interpret_event(futs_state, None)
-                # None means we have no new information about the object.
-                # the interpreter must decide what to do with that, plus the last seen time.
-
-            else:  # these are ordered, so once we see one that's not stale, we can stop checking.
+        resolved = list[tuple[K, float]]()
+        for key, last_seen_at in snapshot:
+            if now <= last_seen_at + self._check_stale_seconds:
+                # these are ordered, so once we see one that's not stale, we can stop checking.
                 # this prevents us from having to do O(N) checks for every update.
                 break
+
+            if self._decide_stale(key, last_seen_at, now):
+                resolved.append((key, last_seen_at))
+
+        return resolved

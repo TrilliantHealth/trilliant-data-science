@@ -5,7 +5,7 @@ from functools import wraps
 import urllib3.exceptions
 from kubernetes import client
 
-from . import auth, config
+from . import api_errors, auth, config
 from ._shared import logger
 
 F = ty.TypeVar("F", bound=ty.Callable)
@@ -56,6 +56,7 @@ def k8s_sdk_retry(
                     return f(*args, **kwargs)
                 except Exception as ex:
                     # some shared behavior for all exceptions means we want a single except block
+                    api_errors.record(ex)
                     _raise_if_max(i)
                     delay = config.k8s_monitor_delay()
                     if isinstance(ex, _URLLIB_COMMON):

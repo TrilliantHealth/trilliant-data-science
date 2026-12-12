@@ -10,12 +10,15 @@ from thds.termtool.colorize import colorized
 from . import config, counts, job_failure, uncertain_future
 from .job_failure import K8sJobFailedError
 from .jobs import (
+    READ_ERRORS,
     delete_job,
     get_job,
     is_job_failed,
     is_job_succeeded,
     is_mops_exception_failure,
     job_source,
+    job_was_deleted,
+    read_job,
 )
 from .target import K8sTarget, resolve_target
 
@@ -46,6 +49,46 @@ def _check_newly_finished(job_name: str, target: K8sTarget) -> str:
     return f"- ({launched - counts.inc(counts.FINISH_COUNT)} unfinished of {launched})"
 
 
+def _interpret_fetched_job(
+    job_name: str,
+    target: K8sTarget,
+    fetched: client.models.V1Job,
+    job_seen: bool,
+    time_since_last_seen: float,
+) -> bool | uncertain_future.NotYetDone:
+    if is_job_succeeded(fetched):
+        logger.warning(
+            UNUSUAL(
+                f"Job {job_name} had no recent watch update but EXISTS and SUCCEEDED in k8s "
+                f"(JOB_SEEN={job_seen}, stale_for={time_since_last_seen:.1f}s) - recovering"
+            )
+        )
+        return True
+
+    if is_job_failed(fetched):
+        if is_mops_exception_failure(fetched):
+            logger.info(
+                f"Job {job_name} exited with mops exception code (backup fetch) "
+                f"(JOB_SEEN={job_seen}, stale_for={time_since_last_seen:.1f}s)"
+            )
+            return True
+
+        logger.error(
+            f"Job {job_name} had no recent watch update but EXISTS and FAILED in k8s "
+            f"(JOB_SEEN={job_seen}, stale_for={time_since_last_seen:.1f}s)"
+        )
+        raise job_failure.job_failed_error(
+            f"Job {job_name} failed (found via backup fetch): {fetched.status}",
+            job_failure.job_pods(job_name, target),
+        )
+
+    logger.info(
+        f"Job {job_name} still running (backup fetch confirmed) - "
+        f"watch stale for {time_since_last_seen:.1f}s but job is healthy"
+    )
+    return uncertain_future.NotYetDone()
+
+
 def _check_job_before_timeout(
     job_name: str, target: K8sTarget, job_seen: bool, time_since_last_seen: float
 ) -> ty.Union[bool, uncertain_future.NotYetDone, None]:
@@ -57,7 +100,6 @@ def _check_job_before_timeout(
 
     Returns:
         True: Job definitely succeeded - resolve future successfully
-        False: Unusual success (currently unused)
         NotYetDone: Job is still running - keep waiting, don't timeout
         None: Can't determine state - proceed with timeout (job doesn't exist or fetch failed)
     """
@@ -65,39 +107,7 @@ def _check_job_before_timeout(
         # get_job uses the existing cache + backup fetch abstraction
         fetched = get_job(job_name, target)
         if fetched:
-            if is_job_succeeded(fetched):
-                logger.warning(
-                    UNUSUAL(
-                        f"Job {job_name} was not seen by watch but EXISTS and SUCCEEDED in k8s "
-                        f"(JOB_SEEN={job_seen}, stale_for={time_since_last_seen:.1f}s) - recovering"
-                    )
-                )
-                return True
-
-            if is_job_failed(fetched):
-                if is_mops_exception_failure(fetched):
-                    logger.info(
-                        f"Job {job_name} exited with mops exception code (backup fetch) "
-                        f"(JOB_SEEN={job_seen}, stale_for={time_since_last_seen:.1f}s)"
-                    )
-                    return True
-
-                logger.error(
-                    f"Job {job_name} was not seen by watch but EXISTS and FAILED in k8s "
-                    f"(JOB_SEEN={job_seen}, stale_for={time_since_last_seen:.1f}s)"
-                )
-                raise job_failure.job_failed_error(
-                    f"Job {job_name} failed (found via backup fetch): {fetched.status}",
-                    job_failure.job_pods(job_name, target),
-                )
-
-            # Job exists and is still running - the watch just isn't giving us updates,
-            # but the job is fine. Keep waiting rather than timing out.
-            logger.info(
-                f"Job {job_name} still running (backup fetch confirmed) - "
-                f"watch stale for {time_since_last_seen:.1f}s but job is healthy"
-            )
-            return uncertain_future.NotYetDone()
+            return _interpret_fetched_job(job_name, target, fetched, job_seen, time_since_last_seen)
 
         # Job doesn't exist in k8s - this is a real problem, proceed with timeout
         logger.error(
@@ -113,6 +123,42 @@ def _check_job_before_timeout(
         )
 
     return None  # proceed with timeout
+
+
+def _check_seen_job_without_news(
+    job_name: str, target: K8sTarget, time_since_last_seen: float
+) -> bool | uncertain_future.NotYetDone:
+    """A running Job emits no events, so silence is not evidence it is gone. Returns
+    False ("unusual success") only on a seen delete or a 404, and NotYetDone when the
+    Job cannot be read."""
+    if job_was_deleted(job_name, target):
+        logger.warning(
+            UNUSUAL(
+                f"Previously-seen job {job_name} was deleted (the watch saw the delete)"
+                " - assuming success!"
+            )
+        )
+        return False
+
+    try:
+        fetched = read_job(job_name, target)
+    except READ_ERRORS as err:
+        logger.warning(
+            f"Previously-seen job {job_name} has had no watch update for {time_since_last_seen:.1f}s,"
+            f" and a direct read failed ({type(err).__name__}: {err}) - still waiting"
+        )
+        return uncertain_future.NotYetDone()
+
+    if fetched is None:
+        logger.warning(
+            UNUSUAL(
+                f"Previously-seen job {job_name} no longer exists (a direct read returned 404)"
+                " - assuming success!"
+            )
+        )
+        return False
+
+    return _interpret_fetched_job(job_name, target, fetched, True, time_since_last_seen)
 
 
 class _CancellableJobFuture(futures.PFuture[bool]):
@@ -194,14 +240,10 @@ def make_job_completion_future(
     ) -> ty.Union[uncertain_future.NotYetDone, bool]:
         nonlocal JOB_SEEN
         if not job:
-            if JOB_SEEN:
-                logger.warning(
-                    UNUSUAL(f"Previously-seen job {job_name} no longer exists - assuming success!")
-                )
-                # we hereby indicate an unusual success to the Future waiter.
-                return False
-
             time_since_last_seen = uncertain_future.official_timer() - last_seen_at
+            if JOB_SEEN:
+                return _check_seen_job_without_news(job_name, target, time_since_last_seen)
+
             if time_since_last_seen > config.k8s_watch_object_stale_seconds():
                 # this is 5 minutes by default as of 2025-07-15.
                 # Before timing out, check the actual job state - we might be able to recover

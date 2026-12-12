@@ -10,7 +10,7 @@ from thds.termtool.colorize import colorized
 
 from . import config
 from ._shared import logger
-from .jobs import get_job, is_job_failed, is_job_succeeded
+from .jobs import READ_ERRORS, get_job, is_job_failed, is_job_succeeded, job_was_deleted, read_job
 
 UNUSUAL = colorized(fg="white", bg="yellow")
 
@@ -40,10 +40,26 @@ def wait_for_job(job_name: str, short_name: str = "") -> bool:
         while True:
             time.sleep(0.5 if found_at_least_once else 10.0)
             job = get_job(job_name)
-            if not job:
-                if found_at_least_once:
-                    logger.warning(UNUSUAL(f"Known job {job_name} no longer exists - assuming success!"))
+            if not job and found_at_least_once:
+                if job_was_deleted(job_name):
+                    logger.warning(UNUSUAL(f"Known job {job_name} was deleted - assuming success!"))
                     return True
+
+                try:
+                    job = read_job(job_name)
+                except READ_ERRORS as err:
+                    logger.warning(f"Could not read known job {job_name} ({err}) - still waiting")
+                    continue
+
+                if not job:
+                    logger.warning(
+                        UNUSUAL(
+                            f"Known job {job_name} returned 404 on a direct read - assuming success!"
+                        )
+                    )
+                    return True
+
+            if not job:
                 max_wait_seconds = _max_no_job_wait().total_seconds()
                 if default_timer() - start_time > max_wait_seconds:
                     logger.error(

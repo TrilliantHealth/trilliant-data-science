@@ -47,7 +47,7 @@ from thds.core import futures, scope
 from thds.core.log import getLogger, logger_context
 from thds.termtool.colorize import colorized
 
-from . import config, narrow
+from . import api_errors, config, narrow
 from .target import K8sTarget, resolve_target
 from .too_old_resource_version import parse_too_old_resource_version
 from .uncertain_future import FutureInterpreter, UncertainFuturesTracker
@@ -153,6 +153,7 @@ def yield_objects_from_list(
     # quickly if we don't hear anything for a while, and the config defaults are.
     object_type_hint: str = "items",
     init: ty.Optional[ty.Callable[[], None]] = None,
+    on_listed: ty.Callable[[K8sTarget], None] = lambda _: None,
     **kwargs: ty.Any,
 ) -> ty.Iterator[ty.Tuple[K8sTarget, T, EventType]]:
     ex = None
@@ -161,6 +162,7 @@ def yield_objects_from_list(
 
     loop_count = 0
     events_yielded = 0
+    listed_at: float | None = None
     # Watchdog timeout: use server_timeout as the max time we'll wait for any event
     watchdog_timeout = server_timeout
     while True:
@@ -176,9 +178,13 @@ def yield_objects_from_list(
 
             initial_list = list_method(namespace=target.namespace)
             list_meta = narrow.required(initial_list.metadata, "list metadata")
-            logger.debug(
+            now = _watch_timer()
+            since_previous = f", {now - listed_at:.0f}s after the previous list" if listed_at else ""
+            listed_at = now
+            on_listed(target)
+            logger.info(
                 f"Watch loop #{loop_count}: Listed {len(initial_list.items)} {object_type_hint} "
-                f"in {target} (resource_version={list_meta.resource_version})"
+                f"in {target}{since_previous} (resource_version={list_meta.resource_version})"
             )
 
             # Create watch with watchdog monitoring BEFORE FETCH phase
@@ -224,13 +230,15 @@ def yield_objects_from_list(
             )
 
         except urllib3.exceptions.ProtocolError as pe:
+            api_errors.record(pe)
             logger.warning(
                 f"Watch loop #{loop_count}: ProtocolError after {events_yielded} events - "
                 f"{type(pe).__name__}: {pe}"
             )
             ex = None
-        except urllib3.exceptions.ReadTimeoutError:
-            logger.debug(
+        except urllib3.exceptions.ReadTimeoutError as rte:
+            api_errors.record(rte)
+            logger.info(
                 f"Watch loop #{loop_count}: ReadTimeoutError after {events_yielded} events - restarting"
             )
             ex = None
@@ -239,6 +247,7 @@ def yield_objects_from_list(
             if too_old:
                 logger.debug(f"Immediately retrying {too_old}")
             else:
+                api_errors.record(e)
                 logger.exception(f"Unexpected exception while listing {object_type_hint}")
             ex = e
 
@@ -340,6 +349,7 @@ def create_watch_thread(
     target: K8sTarget,
     *,
     typename: str = "object",
+    on_listed: ty.Callable[[K8sTarget], None] = lambda _: None,
 ) -> threading.Thread:
     return threading.Thread(
         target=callback_events,
@@ -351,6 +361,7 @@ def create_watch_thread(
                 # arguably this wrapper could be composed externally, but i see no use cases so far where we'd want that.
                 object_type_hint=typename + "s",
                 init=lambda: logger.info(STARTING(f"Watching {typename}s in {target}")),
+                on_listed=on_listed,
             ),
         ),
         daemon=True,
@@ -452,6 +463,10 @@ class _SeenObjectContainer(ty.Generic[K, T]):
         return None
 
 
+def _ago(now: float, at: float | None) -> str:
+    return f"{now - at:.0f}s ago" if at else "never"
+
+
 class WatchingObjectSource(ty.Generic[T]):
     """Efficiently 'get' objects by launching a single thread to
     watch for changes to all such objects in a given namespace.
@@ -484,13 +499,15 @@ class WatchingObjectSource(ty.Generic[T]):
         self.get_name = get_name
         self.typename = typename
         self._limiter = OneShotLimiter()
-        self._uncertain_futures = UncertainFuturesTracker[tuple[K8sTarget, str], T](
-            config.k8s_watch_object_stale_seconds()
-        )
+        self._stale_seconds = config.k8s_watch_object_stale_seconds()
+        self._uncertain_futures = UncertainFuturesTracker[tuple[K8sTarget, str], T](self._stale_seconds)
         self._seen_objects = _SeenObjectContainer[tuple[K8sTarget, str], T](
             lambda target_and_name: backup_fetch(*target_and_name) if backup_fetch else None
         )
         self._last_gc_time = 0.0  # for rate-limiting staleness GC
+        self._sweeping = threading.Lock()
+        self._listed_at = dict[K8sTarget, float]()
+        self._answered_at = dict[K8sTarget, float]()
 
     def _add_object(self, target: K8sTarget, obj: T, event_type: EventType) -> None:
         """This is where we receive updates from the k8s API."""
@@ -499,6 +516,7 @@ class WatchingObjectSource(ty.Generic[T]):
             return
 
         key = (target, self.get_name(obj))
+        self._answered_at[target] = _watch_timer()
         self._seen_objects.set_object(key, obj, deleted=event_type == "DELETED")
         self._uncertain_futures.update(key, obj)
         logger.debug("%s %s updated", self.typename, key)
@@ -511,9 +529,37 @@ class WatchingObjectSource(ty.Generic[T]):
             return
 
         now = _watch_timer()
-        if now - self._last_gc_time > 30:
-            self._uncertain_futures.gc_stale()
+        if now - self._last_gc_time > 30 and self._sweeping.acquire(blocking=False):
+            # the sweep may read many objects from the API, so it runs beside this thread,
+            # which must keep consuming events.
             self._last_gc_time = now
+            threading.Thread(target=self._sweep_stale, daemon=True).start()
+
+    def _sweep_stale(self) -> None:
+        try:
+            for stale_key, last_seen_at in self._uncertain_futures.gc_stale():
+                logger.warning(self._describe_resolved_without_news(stale_key, last_seen_at))
+        except Exception:
+            logger.exception(f"Stale {self.typename} sweep failed")
+        finally:
+            self._sweeping.release()
+
+    def _record_listed(self, target: K8sTarget) -> None:
+        now = _watch_timer()
+        self._listed_at[target] = now
+        self._answered_at[target] = now
+
+    def _describe_resolved_without_news(self, key: tuple[K8sTarget, str], last_seen_at: float) -> str:
+        now = _watch_timer()
+        target, name = key
+        return (
+            f"The {self.typename} watch went quiet on {name} in {target}, and its future resolved:"
+            f" last seen {_ago(now, last_seen_at)},"
+            f" its watch last heard from the API {_ago(now, self._answered_at.get(target))},"
+            f" last listed {_ago(now, self._listed_at.get(target))},"
+            f" stale threshold {self._stale_seconds}s;"
+            f" process-wide, {api_errors.summary(max(now - last_seen_at, self._stale_seconds))}"
+        )
 
     def _start_watcher_thread(self, target: K8sTarget) -> None:
         create_watch_thread(
@@ -521,6 +567,7 @@ class WatchingObjectSource(ty.Generic[T]):
             self._add_object,
             target,
             typename=self.typename,
+            on_listed=self._record_listed,
         ).start()
 
     @scope.bound

@@ -1,3 +1,13 @@
+### 3.36.20261211
+
+- A Kubernetes Job that the watch saw and then heard nothing about for
+  `mops.k8s.watch.object_stale_seconds` is no longer assumed to have succeeded. mops now requires
+  evidence that the Job is gone: the watch saw it deleted, or a direct read returns 404. A Job that is
+  still running, or that cannot be read, keeps waiting. `wait_for_job` makes the same check.
+- When a watched Job's future resolves after the watch went quiet, mops logs a warning with the time
+  since the Job was last seen, the time since the API last answered, the stale threshold, the time since
+  the last list, and recent Kubernetes API errors. Watch relists and timeouts now log at INFO.
+
 ### 3.36.20261203
 
 - A failed Job whose pod reports a container as OOM-killed now raises `K8sJobOOMKilledError`, a subclass
