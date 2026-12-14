@@ -36,6 +36,12 @@ from .write import LeaseEmitter, LeasefileWriter
 
 logger = log.getLogger(__name__)
 
+# A write too slow to confirm may have landed over a lease that another acquirer confirmed
+# while it was in flight. A holder that keeps maintaining its lease rewrites it within one
+# expiry, so waiting this long before writing again lets us see it rather than take the
+# lease from under it. A holder that does not maintain its lease loses it to expiry anyway.
+_SLOW_WRITE_RETRY_EXPIRIES = 1.0
+
 
 def acquire(  # noqa: C901
     lease_dir_uri: str,
@@ -75,6 +81,9 @@ def acquire(  # noqa: C901
     specify a higher acquire_margin that will be closer to the largest latency you expect
     any of your clients to experience.
 
+    A write so slow that the write plus this wait would outlast `expire` is not confirmed;
+    the next attempt waits one `expire` before writing again.
+
     `block` is the _minimum_ amount of time to wait before returning None if the lease
     cannot be acquired. A zero length block will cause acquire to return None after the
     first unsuccessful attempt. Passing block=None will block until first acquisition.
@@ -96,6 +105,7 @@ def acquire(  # noqa: C901
         )
 
     acquire_margin_s = acquire_margin.total_seconds()
+    expire_s = expire.total_seconds()
     if acquire_margin_s < 0:
         raise ValueError(f"Acquire margin may not be negative: {acquire_margin_s}")
 
@@ -137,9 +147,7 @@ def acquire(  # noqa: C901
 
     acquire_delay = 0.0
 
-    def determine_acquire_delay(before_read: float) -> float:
-        # decide how long we're going to wait.
-        read_write_delay = timeit.default_timer() - before_read
+    def determine_acquire_delay(read_write_delay: float) -> float:
         if acquire_margin_s and read_write_delay > acquire_margin_s:
             logger.warning(
                 f"It took longer ({read_write_delay}) than the acquire margin"
@@ -185,11 +193,27 @@ def acquire(  # noqa: C901
             logger.debug("Lease %s does not exist - will attempt to lease it.", lease_dir_uri)
 
         # lease has expired or does not exist - attempt to acquire it by writing!
+        before_write = timeit.default_timer()
         leasefile_writer.write()
+        after_write = timeit.default_timer()
 
         # wait for a long enough time that we feel confident we were the last writer and
         # not just the fastest write-then-reader.
-        acquire_delay = determine_acquire_delay(before_read)
+        confirm_delay = determine_acquire_delay(after_write - before_read)
+        if after_write - before_write + confirm_delay > expire_s:
+            retry_delay = expire_s * _SLOW_WRITE_RETRY_EXPIRIES
+            logger.warning(
+                "Lease write for %s was too slow to confirm (read %.2fs, write %.2fs);"
+                " retrying in %.2fs",
+                lease_dir_uri,
+                before_write - before_read,
+                after_write - before_write,
+                retry_delay,
+            )
+            time.sleep(retry_delay)
+            continue
+
+        acquire_delay = confirm_delay
         logger.debug(
             "Waiting %s seconds before checking lease to see if we acquired it...", acquire_delay
         )

@@ -47,6 +47,10 @@ ever acquired (because it expired), the runtime shim will be called on a fresh t
 invocation, and the future resolves with its outcome. Any error encountered while waiting also resolves
 the future (exceptionally) - a lease-blocked future is never silently stranded.
 
+To acquire a lease, a process writes its own lease file, waits twice as long as its read and write took,
+and reads the file back: if its write is still there, it holds the lease. A write so slow that it would
+expire during that wait is not confirmed. The process waits one full expiry instead, then tries again.
+
 When the lease holder is a thread in this same process, the waiter also subscribes to the holder's
 completion, via a process-local registry (`runner/same_process_in_flight.py`). The future then resolves as soon as
 the holder finishes, without waiting out the backoff. Timed polling remains the backstop, so a raced

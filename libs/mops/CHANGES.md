@@ -1,3 +1,8 @@
+### 3.36.20261214
+
+- Lease acquisition retries a lease write too slow to confirm before the lease expires, after waiting one
+  expiry.
+
 ### 3.36.20261211
 
 - A Kubernetes Job that the watch saw and then heard nothing about for
