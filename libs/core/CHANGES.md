@@ -1,3 +1,11 @@
+### 1.59.20261214
+
+- New: `calgitver.clean_calgitver(strict=True)` reads Git on every call, ignoring the `CALGITVER`
+  environment variable, and raises if an untracked file that the repository's `.gitignore` files do not
+  exclude is present, even if `.git/info/exclude` or a global `core.excludesFile` hides it, or if a
+  submodule has changes or untracked files. `calgitver.uncached` and `git.is_clean(untracked=True)` take
+  matching keyword-only options. The defaults are unchanged.
+
 ### 1.59.20261201
 
 - `partition.derive_partition_min_max` partitions a range of one value, rather than failing an assertion:

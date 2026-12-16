@@ -34,8 +34,24 @@ def get_commit_hash() -> str:
     return _simple_run("git rev-parse --verify HEAD")
 
 
-def is_clean() -> bool:
+def is_clean(*, untracked: bool = False) -> bool:
+    """Whether the working tree has no staged or unstaged changes since the last commit.
+
+    With `untracked`, an untracked file that the repository's `.gitignore` files do not exclude also makes
+    the tree dirty. Personal exclusions, in `.git/info/exclude` or a global `core.excludesFile`, do not hide
+    it. A submodule with changes or untracked files also makes the tree dirty; inside it, the submodule's own
+    rules, personal exclusions included, decide what counts. Neither mode sees a change to a tracked file
+    marked `skip-worktree` or `assume-unchanged`.
+    """
     LOGGER.debug("`is_clean` reading from Git repo.")
+    if untracked:
+        # `ls-files` applies only `.gitignore` files because `--exclude-standard` is not given, and `:/`
+        # lists from the repository root. Both commands print nothing for a clean tree.
+        return "" == _simple_run(
+            ["git", "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"]
+        ) and "" == _simple_run(
+            ["git", "ls-files", "--others", "--exclude-per-directory=.gitignore", "--", ":/"]
+        )
     # command will show changes (staged and unstaged) in the working tree since the last commit.
     # if there are none (i.e the repo is clean), an empty string will be printed
     # https://git-scm.com/docs/git-diff#Documentation/git-diff.txt-Variouswaystocheckyourworkingtree

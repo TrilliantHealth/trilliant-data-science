@@ -20,7 +20,7 @@ from . import git
 SHORT_HASH = 7
 
 
-def uncached() -> str:
+def uncached(*, strict: bool = False) -> str:
     """This is the 'proper', deterministic CalGitVer - unlike the nondeterministic
     meta.make_calgitver when the repo is dirty. It does allow for the possibility of
     override via environment variable, which is intended to support nonlocal runtime
@@ -34,9 +34,11 @@ def uncached() -> str:
     trying to use this for production use cases, especially if in a Docker image or Spark
     cluster.
 
+    With `strict`, the environment variable is ignored and an untracked file that the
+    repository's `.gitignore` files do not exclude makes the version dirty (see `git.is_clean`).
     """
     env_var = os.getenv("CALGITVER")
-    if env_var:
+    if env_var and not strict:
         return env_var
 
     commit_datetime, commit_hash = git.get_commit_datetime_and_hash()
@@ -46,13 +48,18 @@ def uncached() -> str:
             (
                 commit_datetime,
                 commit_hash[:SHORT_HASH],
-                "" if git.is_clean() else "dirty",
+                "" if git.is_clean(untracked=strict) else "dirty",
             ),
         )
     )
 
 
-cached = lru_cache(maxsize=1)(uncached)
+@lru_cache(maxsize=1)
+def cached() -> str:
+    """`uncached()`, computed once per process."""
+    return uncached()
+
+
 calgitver = cached
 
 
@@ -60,12 +67,18 @@ def is_clean(cgv: str) -> bool:
     return bool(cgv and not cgv.endswith("-dirty"))
 
 
-def clean_calgitver() -> str:
+def clean_calgitver(*, strict: bool = False) -> str:
     """Only allow CalGitVer computed from a clean repository.
 
     Particularly useful for strict production environments.
+
+    With `strict`, read Git on every call, ignoring the `CALGITVER` environment variable and
+    the cache, and count an untracked file that the repository's `.gitignore` files do not
+    exclude as dirty, even if a personal exclusion hides it. Use it for a cache key that must
+    cover files a program finds by listing a directory. A change to a tracked file marked
+    `skip-worktree` or `assume-unchanged` still goes unseen.
     """
-    cgv = calgitver()
+    cgv = uncached(strict=True) if strict else calgitver()
     if not is_clean(cgv):
         raise ValueError(f"CalGitVer {cgv} was computed from a dirty repository!")
     return cgv
