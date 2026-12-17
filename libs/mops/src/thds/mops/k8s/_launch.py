@@ -23,12 +23,19 @@ from .retry import k8s_sdk_retry
 from .target import K8sTarget, Resolvable, resolve_target
 
 JobTransform = ty.Callable[["client.models.V1Job"], "client.models.V1Job"]
+JobProvisioner = ty.Callable[["client.models.V1Job", K8sTarget], None]
 
 JOB_TRANSFORM = core.config.item("mops.k8s.job_transform", default="")
 # Dotted import path to a callable that transforms the V1Job before launch.
 # Signature: (V1Job) -> V1Job. Used for auth embedding (e.g., Azure Workload Identity).
 # If not set, the job is launched without transformation.
 # TH users get this configured via east_config.toml to point to thds_std.embed_thds_auth.
+
+JOB_PROVISIONER = core.config.item("mops.k8s.job_provisioner", default="")
+# Dotted import path to a callable that creates objects in the cluster that the Job needs, such as a
+# role binding for its service account. Signature: (V1Job, K8sTarget) -> None.
+# `launch` calls it with the transformed Job after it upserts the namespace and before it creates the
+# Job, and not on a dry run, so it is the place for side effects that a transform must not have.
 
 
 def _identity_transform(v1_job_body: "client.models.V1Job") -> "client.models.V1Job":
@@ -48,6 +55,17 @@ def load_configured_job_transform() -> JobTransform:
     except (ValueError, ImportError, AttributeError) as e:
         logger.warning(f"Failed to load job transform '{import_path}': {e}")
         return _identity_transform
+
+
+def _configured_job_provisioner() -> ty.Optional[JobProvisioner]:
+    import_path = JOB_PROVISIONER()
+    if not import_path:
+        return None
+    # A path that does not import raises, where the job transform's falls back to no transform: a
+    # launch without its provisioner lacks objects it needs in the cluster, and fails later and less
+    # clearly.
+    module_path, func_name = import_path.rsplit(".", 1)
+    return ty.cast(JobProvisioner, getattr(importlib.import_module(module_path), func_name))
 
 
 LAUNCHED = colorized(fg="white", bg="green")
@@ -271,6 +289,8 @@ def launch(  # noqa: C901
         )
         return actual_transform(assemble_base_job())
 
+    provision_job = _configured_job_provisioner()
+    # ^ loaded before a dry run returns, so that a dry run also fails on a path that does not import
     if dry_run:
         job_with_all_transforms()
         logger.info("Dry run assembly successful; not launching...")
@@ -284,7 +304,10 @@ def launch(  # noqa: C901
             upsert_namespace(target.namespace, target.kubeconfig_context)
             # we do the job transform after actually upserting the namespace so that
             # the transform can use the namespace if necessary.
-            return job_with_all_transforms()
+            job = job_with_all_transforms()
+            if provision_job:
+                provision_job(job, target)
+            return job
 
     body = prepare_job()
     job = k8s_sdk_retry(lambda _: ((target, body), dict(retried=True)))(_create_job)(target, body)

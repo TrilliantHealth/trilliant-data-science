@@ -1,3 +1,13 @@
+## 3.37
+
+- Fixed: `k8s.apply_yaml` imports without `packaging`, which mops does not depend on.
+- `apply_yaml`, `create_yaml_template` and `kubectl_apply_file` in `k8s.apply_yaml` take an optional
+  `kubeconfig_context`.
+- `k8s.launch` calls the callable that the new config item `mops.k8s.job_provisioner` names, with the
+  transformed Job and the cluster and namespace it launches to, after it upserts the namespace and before
+  it creates the Job. A dry run does not call it.
+
+
 ### 3.36.20261214
 
 - Lease acquisition retries a lease write too slow to confirm before the lease expires, after waiting one

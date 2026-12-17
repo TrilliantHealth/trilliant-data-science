@@ -1014,7 +1014,7 @@ dev = [
 
 [[package]]
 name = "thds-mops"
-version = "3.36"
+version = "3.37"
 source = { editable = "." }
 dependencies = [
     { name = "azure-core" },
