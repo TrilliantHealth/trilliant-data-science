@@ -17,7 +17,7 @@ from thds.termtool.colorize import colorized
 
 from . import config, cost, counts, job_future, logging, narrow, runtime_context
 from ._shared import logger
-from .auth import api_client, upsert_namespace
+from .auth import api_client, require_service_account, upsert_namespace
 from .node_selection import NodeNarrowing, ResourceDefinition
 from .retry import k8s_sdk_retry
 from .target import K8sTarget, Resolvable, resolve_target
@@ -310,6 +310,16 @@ def launch(  # noqa: C901
             return job
 
     body = prepare_job()
+    # after the transform, which may choose the ServiceAccount, and the provisioner, which may
+    # create it. Outside prepare_job's launch slot, so launches stalled on one ServiceAccount's
+    # read cannot hold every slot; a slot is taken only for the read itself.
+    if config.check_service_accounts():
+        k8s_sdk_retry()(require_service_account)(
+            target.namespace,
+            narrow.pod_spec(body).service_account_name or "",
+            target.kubeconfig_context,
+            read_slot=_SIMULTANEOUS_LAUNCHES,
+        )
     job = k8s_sdk_retry(lambda _: ((target, body), dict(retried=True)))(_create_job)(target, body)
     logger.info(LAUNCHED(f"Job {name} launched!") + f" on {container_image}")
     return core.futures.make_lazy(_launch_logs_and_create_future)(  # see below for implementation

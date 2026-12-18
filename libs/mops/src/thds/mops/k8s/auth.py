@@ -1,7 +1,9 @@
+import contextlib
 import os
 import typing as ty
-from threading import RLock
+from threading import Lock, RLock
 
+import urllib3.exceptions
 from cachetools import TTLCache
 from kubernetes import client, config
 
@@ -109,6 +111,80 @@ def upsert_namespace(
         logger.info(f"Creating namespace {namespace}")
         kubeapi.create_namespace(ns_obj)
     created_cache.add(key)
+
+
+class MissingServiceAccountError(Exception):
+    """The Job's ServiceAccount does not exist in its namespace."""
+
+
+_ServiceAccountKey = ty.Tuple[str, str, str]  # (kubeconfig context, namespace, ServiceAccount)
+_SERVICE_ACCOUNT_READ_TIMEOUT = (5.0, 10.0)  # (connect, read) seconds
+_found_service_accounts: ty.Set[_ServiceAccountKey] = set()
+_service_account_locks: ty.Dict[_ServiceAccountKey, Lock] = dict()
+_service_account_locks_lock = Lock()
+
+
+def _service_account_lock(key: _ServiceAccountKey) -> Lock:
+    with _service_account_locks_lock:
+        return _service_account_locks.setdefault(key, Lock())
+
+
+def require_service_account(
+    namespace: str,
+    service_account: str,
+    kubeconfig_context: str = "",
+    read_slot: ty.ContextManager[ty.Any] = contextlib.nullcontext(),
+) -> None:
+    """Raise if the ServiceAccount is missing, rather than create a Job that never starts.
+
+    Kubernetes refuses every pod of such a Job, and the Job never fails, so its caller
+    would wait forever. Reads once per process for each ServiceAccount found; a missing
+    one is read again on the next launch. The `default` ServiceAccount is not read: every
+    namespace gets one, a moment after the namespace is created.
+
+    Each ServiceAccount has its own lock, so a slow read holds up only launches under that
+    ServiceAccount. `read_slot` is held only for the read itself. A read that cannot reach
+    the API, or is not allowed, launches anyway."""
+    if not service_account or service_account == "default":
+        return
+    key = (kubeconfig_context, namespace, service_account)
+    if key in _found_service_accounts:
+        return
+    with _service_account_lock(key):
+        if key in _found_service_accounts:
+            return
+        kubeapi = client.CoreV1Api(api_client=api_client(kubeconfig_context))
+        try:
+            with read_slot:
+                kubeapi.read_namespaced_service_account(
+                    name=service_account,
+                    namespace=namespace,
+                    _request_timeout=_SERVICE_ACCOUNT_READ_TIMEOUT,
+                )
+        except client.exceptions.ApiException as e:
+            if e.status == 404:
+                raise MissingServiceAccountError(
+                    f"ServiceAccount {service_account} does not exist in namespace {namespace}."
+                    " Kubernetes would create no pods for this Job. Create the ServiceAccount,"
+                    " or launch the Job under one that exists."
+                ) from e
+            if e.status != 403:
+                raise
+            logger.warning(
+                "Cannot read ServiceAccount %s in namespace %s, so cannot check that it exists",
+                service_account,
+                namespace,
+            )
+        except urllib3.exceptions.HTTPError as e:
+            # not cached, so the next launch reads again
+            logger.warning(
+                "Could not read ServiceAccount %s in namespace %s (%s); launching without checking it",
+                service_account,
+                namespace,
+                e,
+            )
+            return
+        _found_service_accounts.add(key)
 
 
 def core_client() -> client.CoreV1Api:

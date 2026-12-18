@@ -52,19 +52,19 @@ k8s_transient_api_error_max_retries = config.item(
 # retries of a 429 or 5xx API response, which back off 1, 2, 4, 8, 16s... rather than
 # waiting the monitor delay.
 
-# In the East, we use the newer pod managed identity by default,
-# which provides access to a metadata endpoint that Azure clients know
-# how to access automatically.
-# https://docs.microsoft.com/en-us/azure/aks/use-azure-ad-pod-identity
+# Deprecated, and no longer read: mops adds no AAD Pod Identity label. Kept so that existing
+# imports and config files keep working.
 aad_pod_managed_identity = config.item("mops.k8s.azure.aad_pod_managed_identity", "")
 
-# but there's an even newer, better type of auth called Workload
-# Identity, which unfortunately requires specific infrastructure
-# configuration that lives outside this library.
-# https://azure.github.io/azure-workload-identity/docs/introduction.html
+# Deprecated, and no longer read: whether a Job's pods get Workload Identity is up to its job
+# transform. Kept so that existing imports and config files keep working.
 namespaces_supporting_workload_identity = config.item(
     "mops.k8s.azure.namespaces_supporting_workload_identity", ["default"]
 )
+
+# Read a Job's ServiceAccount before creating the Job, and raise if it does not exist.
+# Kubernetes creates no pods for such a Job, and the Job never fails.
+check_service_accounts = config.item("mops.k8s.check_service_accounts", False, parse=config.tobool)
 
 # Pin which kubeconfig context this mops config targets. When set, mops loads that
 # context regardless of the user's current-context, so the same config can't

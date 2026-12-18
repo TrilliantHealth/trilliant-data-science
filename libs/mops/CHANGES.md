@@ -1,3 +1,17 @@
+## 3.38
+
+- `mops.k8s.azure.aad_pod_managed_identity` is deprecated, and mops no longer reads it. It stays
+  importable, and a config file that sets it still loads.
+- `mops.k8s.azure.namespaces_supporting_workload_identity` is deprecated, and mops no longer reads it. It
+  stays importable, and a config file that sets it still loads.
+- New config item `mops.k8s.check_service_accounts`, off by default. When it is on, a launch reads the
+  Job's ServiceAccount after the job transform and the job provisioner, and raises
+  `MissingServiceAccountError` if it does not exist, rather than create a Job whose pods Kubernetes
+  refuses and which never fails. Each ServiceAccount found is read once per process, under its own lock,
+  with a 5 s connect and 10 s read timeout. `default` is not read. A read that times out or is not
+  allowed launches anyway.
+
+
 ## 3.37
 
 - Fixed: `k8s.apply_yaml` imports without `packaging`, which mops does not depend on.

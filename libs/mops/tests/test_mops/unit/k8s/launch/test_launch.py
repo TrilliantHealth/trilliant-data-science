@@ -1,4 +1,7 @@
 import contextlib
+import subprocess
+import sys
+import threading
 import typing as ty
 from unittest import mock
 
@@ -13,6 +16,7 @@ def _mock_batch_api() -> ty.Iterator[ty.Tuple[mock.MagicMock, mock.MagicMock]]:
     with (
         mock.patch.object(_launch, "api_client"),
         mock.patch.object(_launch, "upsert_namespace") as upsert,
+        mock.patch.object(_launch, "require_service_account"),
         mock.patch.object(cost, "ensure_started"),
         mock.patch.object(retry.time, "sleep"),
         mock.patch.object(client, "BatchV1Api") as api,
@@ -142,3 +146,94 @@ def test_already_exists_after_a_retried_namespace_setup_raises() -> None:
         with pytest.raises(client.exceptions.ApiException):
             _launch_job()
     api.read_namespaced_job.assert_not_called()
+
+
+def test_by_default_a_launch_does_not_read_its_service_account() -> None:
+    """A fresh process with no job transform or provisioner configured: the public default."""
+    script = """
+import sys
+
+# as in the open-source copy, which leaves these out, and with them our own config
+for internal in ("thds_std", "thds_std_gpu", "job_transforms"):
+    sys.modules[f"thds.mops.k8s.{internal}"] = None
+
+from unittest import mock
+from kubernetes import client
+from thds.mops.k8s import _launch, auth, config, cost
+
+assert not config.check_service_accounts()
+assert not _launch.JOB_TRANSFORM() and not _launch.JOB_PROVISIONER()
+with (
+    mock.patch.object(_launch, "api_client"),
+    mock.patch.object(_launch, "upsert_namespace"),
+    mock.patch.object(cost, "ensure_started"),
+    mock.patch.object(client, "BatchV1Api"),
+    mock.patch.object(auth, "require_service_account") as require,
+    mock.patch.object(_launch, "require_service_account", require),
+):
+    _launch.launch(
+        "example.io/image:tag",
+        ["run"],
+        full_name="job-a",
+        namespace="ns-b",
+        kubeconfig_context="ctx-c",
+        service_account_name="custom-sa",
+    )
+require.assert_not_called()
+"""
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+def test_launches_stalled_on_one_service_account_do_not_hold_up_other_launches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from thds.mops.k8s import auth
+
+    slow_read_started = threading.Event()
+    release_slow_read = threading.Event()
+
+    def read(name: str, namespace: str, **kwargs: ty.Any) -> None:
+        if name == "slow-sa":
+            slow_read_started.set()
+            release_slow_read.wait(timeout=30)
+
+    core_api = mock.MagicMock()
+    core_api.read_namespaced_service_account.side_effect = read
+    monkeypatch.setattr(config.check_service_accounts, "global_value", True)
+    monkeypatch.setattr(auth, "_found_service_accounts", {("ctx-other", "ns-b", "cached-sa")})
+    monkeypatch.setattr(auth, "_service_account_locks", dict())
+    monkeypatch.setattr(auth, "api_client", lambda kubeconfig_context="": None)
+    monkeypatch.setattr(client, "CoreV1Api", lambda api_client=None: core_api)
+    monkeypatch.setattr(_launch, "api_client", mock.Mock())
+    monkeypatch.setattr(_launch, "upsert_namespace", mock.Mock())
+    monkeypatch.setattr(cost, "ensure_started", mock.Mock())
+    monkeypatch.setattr(client, "BatchV1Api", mock.MagicMock())
+
+    def launch(job: str, service_account: str, context: str) -> None:
+        _launch.launch(
+            "example.io/image:tag",
+            ["run"],
+            full_name=job,
+            namespace="ns-b",
+            kubeconfig_context=context,
+            service_account_name=service_account,
+            transform_job=lambda j: j,
+        )
+
+    stalled = [
+        threading.Thread(target=launch, args=(f"stalled-{i}", "slow-sa", "ctx-c"), daemon=True)
+        for i in range(20)  # as many as there are launch slots
+    ]
+    try:
+        for thread in stalled:
+            thread.start()
+        assert slow_read_started.wait(timeout=10)
+        other = threading.Thread(target=launch, args=("other", "cached-sa", "ctx-other"), daemon=True)
+        other.start()
+        other.join(timeout=10)
+        assert not other.is_alive()
+    finally:
+        release_slow_read.set()
+        for thread in stalled:
+            thread.join(timeout=10)
