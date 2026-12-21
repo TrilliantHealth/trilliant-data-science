@@ -1,3 +1,9 @@
+### 3.38.20261218
+
+- Fixed: a file upload that fails no longer leaves later uploads of the same file waiting forever. Calls
+  already waiting on it get its error, a later call tries the upload again, and a successful upload is
+  reused.
+
 ## 3.38
 
 - `mops.k8s.azure.aad_pod_managed_identity` is deprecated, and mops no longer reads it. It stays
