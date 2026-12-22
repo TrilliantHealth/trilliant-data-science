@@ -25,6 +25,7 @@ from ..core.types import Args, F, Kwargs, Serializer, T
 from ..runner import local, peek, shim_builder
 from ..runner.types import FutureShim, Shim, ShimBuilder
 from ..tools.summarize import run_summary
+from ..tools.summarize.argument_uris import ArgumentUris
 from . import _pickle, pickles, sha256_b64
 
 RUNNER_NAME = "mops2-mpf"
@@ -144,12 +145,24 @@ class MemoizingPicklingRunner:
         )
 
     def _serialize_args_kwargs(
-        self, storage_root: str, func: ty.Callable[..., T], args: Args, kwargs: Kwargs
+        self,
+        storage_root: str,
+        func: ty.Callable[..., T],
+        args: Args,
+        kwargs: Kwargs,
+        *,
+        summary_inputs: ArgumentUris | None = None,
     ) -> bytes:
         # Why do we need func in order to serialize args and kwargs? Because
         # we use it to bind the arguments to the function first, which makes that part
         # deterministic and also 'reifies' any default arguments, so we don't have any implicit state.
-        return _pickle.freeze_args_kwargs(self._get_stateful_dumper(storage_root), func, args, kwargs)
+        return _pickle.freeze_args_kwargs(
+            self._get_stateful_dumper(storage_root),
+            func,
+            args,
+            kwargs,
+            summary_inputs,
+        )
 
     def _serialize_invocation(
         self, storage_root: str, func: ty.Callable[..., T], args_kwargs: bytes
@@ -208,13 +221,15 @@ class MemoizingPicklingRunner:
         """
         logger.debug("Preparing to run function via remote shim")
         with _ARGS_CONTEXT.set(args), _KWARGS_CONTEXT.set(kwargs), hashref_context({}):
+            summary_inputs = ArgumentUris() if run_summary.RUN_NAME() else None
             return local.invoke_via_shim_or_return_memoized(
-                self._serialize_args_kwargs,
+                partial(self._serialize_args_kwargs, summary_inputs=summary_inputs),
                 self._serialize_invocation,
                 self._wrap_shim_builder,
                 _pickle.read_metadata_and_object,
                 self._run_directory,
                 self._calls_registry,
+                collect_argument_uris=summary_inputs.collect if summary_inputs is not None else None,
             )(
                 self._rerun_exceptions,
                 function_memospace,

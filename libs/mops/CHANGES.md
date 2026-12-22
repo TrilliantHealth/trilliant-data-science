@@ -1,3 +1,8 @@
+### 3.38.202612212208
+
+- Run summaries collect input URIs during argument serialization, avoiding a second pickle of ordinary
+  arguments.
+
 ### 3.38.20261221
 
 - Fixed: a shared input registered after an earlier one was freed no longer gets the earlier input's

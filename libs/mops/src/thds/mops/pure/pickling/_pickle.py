@@ -15,6 +15,7 @@ from ..core import memo, metadata
 from ..core.source import prepare_source_argument, prepare_source_result
 from ..core.types import Args, Deserializer, Kwargs, SerializerHandler
 from ..core.uris import get_bytes
+from ..tools.summarize.argument_uris import ArgumentUris
 from .pickles import (
     PicklableFunction,
     UnpickleFunctionWithLogicKey,
@@ -42,6 +43,8 @@ _PICKLE_PROTOCOL = 4
 
 
 class _CallbackPickler(pickle.Pickler):
+    summary_inputs: ArgumentUris | None = None
+
     def __init__(self, handlers: ty.Sequence[SerializerHandler], *args: ty.Any, **kwargs: ty.Any):
         kwargs.setdefault("protocol", _PICKLE_PROTOCOL)
         super().__init__(*args, **kwargs)
@@ -53,8 +56,17 @@ class _CallbackPickler(pickle.Pickler):
         for handler in self.handlers:
             pid = handler(obj)
             if pid is not None:
+                if self.summary_inputs is not None:
+                    self.summary_inputs.replaced[id(obj)] = obj
                 return pid
         return None
+
+
+class _ObservingPickler(_CallbackPickler):
+    def reducer_override(self, obj: object) -> ty.Any:
+        assert self.summary_inputs is not None
+        self.summary_inputs.visited.append(obj)
+        return NotImplemented
 
 
 class CallableUnpickler(pickle.Unpickler):
@@ -132,7 +144,13 @@ def read_metadata_and_object(
     return make_read_header_and_object(type_hint, xf_header=_read_metadata_header)(uri)
 
 
-def freeze_args_kwargs(dumper: Dumper, f: ty.Callable, args: Args, kwargs: Kwargs) -> bytes:
+def freeze_args_kwargs(
+    dumper: Dumper,
+    f: ty.Callable,
+    args: Args,
+    kwargs: Kwargs,
+    summary_inputs: ArgumentUris | None = None,
+) -> bytes:
     """Returns a pickled (args, kwargs) tuple, with pre-bound
     arguments to normalize different call structures into a
     canonical/determinstic binding.
@@ -140,7 +158,15 @@ def freeze_args_kwargs(dumper: Dumper, f: ty.Callable, args: Args, kwargs: Kwarg
     Also binds default arguments, for maximum determinism/explicitness.
     """
     bound_arguments = inspect.bind_arguments(f, *args, **kwargs)
-    return gimme_bytes(dumper, (bound_arguments.args, bound_arguments.kwargs))
+    bound = (bound_arguments.args, bound_arguments.kwargs)
+    if summary_inputs is None:
+        return gimme_bytes(dumper, bound)
+
+    with io.BytesIO() as buffer:
+        pickler = _ObservingPickler(dumper.handlers, buffer)
+        pickler.summary_inputs = summary_inputs
+        pickler.dump(bound)
+        return buffer.getvalue()
 
 
 def unfreeze_args_kwargs(

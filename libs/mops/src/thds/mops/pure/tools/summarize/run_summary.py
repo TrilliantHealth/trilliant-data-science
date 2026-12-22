@@ -92,28 +92,38 @@ def _generate_log_filename(
     return run_directory / filename
 
 
-def extract_source_uris(obj: ty.Any) -> ty.Set[str]:
-    uris: ty.Set[str] = set()
+def _collect_source_uri(uris: set[str], unknown: ty.Any) -> None:
+    if isinstance(unknown, type):
+        return
 
-    def extract_uri(unknown: ty.Any) -> None:
-        if hasattr(unknown, "stored_uri") and isinstance(unknown.stored_uri, str):
-            uris.add(unknown.stored_uri)
-        if isinstance(unknown, source.Source):
-            uris.add(unknown.uri)
-        if hasattr(unknown, "sa") and hasattr(unknown, "container") and hasattr(unknown, "path"):
-            uris.add(str(unknown))
-        if isinstance(unknown, str) and (unknown.startswith("adls://") or unknown.startswith("file://")):
-            uris.add(unknown)
-        if hasattr(unknown, "material"):
-            material = unknown.material
-            if callable(material):
-                mat = material()
-                # recurse!
-                for uri in extract_source_uris(mat):
-                    uris.add(uri)
+    if hasattr(unknown, "stored_uri") and isinstance(unknown.stored_uri, str):
+        uris.add(unknown.stored_uri)
+    if isinstance(unknown, source.Source):
+        uris.add(unknown.uri)
+    if hasattr(unknown, "sa") and hasattr(unknown, "container") and hasattr(unknown, "path"):
+        uris.add(str(unknown))
+    if isinstance(unknown, str) and (unknown.startswith("adls://") or unknown.startswith("file://")):
+        uris.add(unknown)
+    if hasattr(unknown, "material"):
+        material = unknown.material
+        if callable(material):
+            mat = material()
+            # recurse!
+            for uri in extract_source_uris(mat):
+                uris.add(uri)
 
+
+def collect_source_uri(uris: set[str], value: ty.Any) -> None:
     try:
-        pickle_visit.recursive_visit(extract_uri, obj)
+        _collect_source_uri(uris, value)
+    except Exception:
+        logger.warning("Unable to inspect %s for run summary URIs", type(value).__name__, exc_info=True)
+
+
+def extract_source_uris(obj: ty.Any) -> set[str]:
+    uris: set[str] = set()
+    try:
+        pickle_visit.recursive_visit(lambda value: collect_source_uri(uris, value), obj)
     except pickle.PicklingError:
         pass
     except Exception as exc:

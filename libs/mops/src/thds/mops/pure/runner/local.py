@@ -59,6 +59,8 @@ def invoke_via_shim_or_return_memoized(  # noqa: C901
     get_meta_and_result: types.GetMetaAndResult,
     run_directory: ty.Optional[Path] = None,
     calls_registry: ty.Mapping[ty.Callable, ty.Collection[ty.Callable]] = dict(),  # noqa: B006
+    *,
+    collect_argument_uris: ty.Callable[[], set[str]] | None = None,
 ) -> ty.Callable[[bool, str, ty.Callable[..., T], Args, Kwargs], MopsFuture[T]]:
     @scope.bound
     def create_invocation_and_result_future(
@@ -137,7 +139,13 @@ def invoke_via_shim_or_return_memoized(  # noqa: C901
             get_meta_and_result,
             run_directory,
             function_memospace.split(pipeline_id)[0],  # runner_prefix
-            run_summary.extract_source_uris((args, kwargs)),
+            (
+                collect_argument_uris()
+                if collect_argument_uris
+                else run_summary.extract_source_uris((args, kwargs))
+            )
+            if run_directory and run_summary.RUN_NAME()
+            else (),
         )
 
         def invoke_with_lease(
