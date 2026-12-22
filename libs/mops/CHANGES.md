@@ -1,3 +1,9 @@
+### 3.38.20261221
+
+- Fixed: a shared input registered after an earlier one was freed no longer gets the earlier input's
+  upload when Python reuses its id. The runner also drops its records of freed shared inputs, so a
+  long-lived runner's memory no longer grows with each one registered.
+
 ### 3.38.20261218
 
 - Fixed: a file upload that fails no longer leaves later uploads of the same file waiting forever. Calls
