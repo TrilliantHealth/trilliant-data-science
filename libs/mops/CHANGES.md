@@ -1,3 +1,8 @@
+### 3.38.20261222
+
+- Fixed: reading a slow result no longer delays other calls that are waiting on a lease in the same
+  process. Lease polls run on a few worker threads, and each waiting call has at most one poll in flight.
+
 ### 3.38.202612212208
 
 - Run summaries collect input URIs during argument serialization, avoiding a second pickle of ordinary

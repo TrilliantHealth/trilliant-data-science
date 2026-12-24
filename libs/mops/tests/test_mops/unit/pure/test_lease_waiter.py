@@ -3,6 +3,7 @@ result, with our own post-takeover result, or with an exception - and never bloc
 registering thread."""
 
 import concurrent.futures
+import contextvars
 import pickle
 import threading
 import time
@@ -334,3 +335,131 @@ def test_pickling_a_pending_future_blocks_until_resolution():
     threading.Timer(0.1, result_ready.set).start()
     restored = pickle.loads(pickle.dumps(fut))  # blocks until the waiter resolves it
     assert restored.result(timeout=0) == (7, None)
+
+
+def test_a_held_unwrap_does_not_delay_an_unrelated_ready_result():
+    unwrap_started = threading.Event()
+    release_unwrap = threading.Event()
+
+    def slow_unwrap(result):
+        unwrap_started.set()
+        assert release_unwrap.wait(10)
+        return (result, None)
+
+    slow = lease_waiter.future_awaiting_lease(
+        "memo://unit/slow-read",
+        what="result",
+        check_result=lambda: "SLOW",
+        unwrap=slow_unwrap,
+        acquire_lease=_no_lease,
+        invoke_with_lease=_no_invoke,
+    )
+    assert unwrap_started.wait(10)
+
+    ready = lease_waiter.future_awaiting_lease(
+        "memo://unit/ready-read",
+        what="result",
+        check_result=lambda: "READY",
+        unwrap=lambda r: (r.lower(), None),
+        acquire_lease=_no_lease,
+        invoke_with_lease=_no_invoke,
+    )
+    try:
+        assert ready.result(timeout=5) == ("ready", None)
+        assert not slow.done()
+    finally:
+        release_unwrap.set()
+    assert slow.result(timeout=10) == ("SLOW", None)
+
+
+def test_polls_of_one_invocation_never_overlap(monkeypatch):
+    monkeypatch.setattr(lease_waiter, "_INITIAL_BACKOFF_S", 0.001)
+    monkeypatch.setattr(lease_waiter, "_MAX_BACKOFF_S", 0.001)
+
+    lock = threading.Lock()
+    active = 0
+    max_active = 0
+    polls = 0
+
+    def check_result():
+        nonlocal active, max_active, polls
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+            polls += 1
+            done = polls >= 20
+        time.sleep(0.005)
+        with lock:
+            active -= 1
+        return "RESULT" if done else None
+
+    fut = lease_waiter.future_awaiting_lease(
+        "memo://unit/overlap",
+        what="result",
+        check_result=check_result,
+        unwrap=lambda r: (r.lower(), None),
+        acquire_lease=_no_lease,
+        invoke_with_lease=_no_invoke,
+    )
+    assert fut.result(timeout=10) == ("result", None)
+    assert max_active == 1
+
+
+def test_context_variables_reach_the_poll(monkeypatch):
+    marker: contextvars.ContextVar[str] = contextvars.ContextVar("lease_waiter_test_marker")
+    seen: list[str] = []
+
+    def check_result():
+        seen.append(marker.get())
+        return "RESULT"
+
+    marker.set("from-the-registering-caller")
+    fut = lease_waiter.future_awaiting_lease(
+        "memo://unit/context",
+        what="result",
+        check_result=check_result,
+        unwrap=lambda r: (r.lower(), None),
+        acquire_lease=_no_lease,
+        invoke_with_lease=_no_invoke,
+    )
+    assert fut.result(timeout=10) == ("result", None)
+    assert seen == ["from-the-registering-caller"]
+
+
+def test_a_wakeup_published_mid_poll_is_picked_up_by_another_worker(monkeypatch):
+    # The first poll finishes with a wakeup already requested, and the rescheduling worker
+    # then holds for another poll worker to start the next poll. Nothing but that handoff
+    # can resolve the future within the assertion window, and it must not raise on re-entry.
+    memo_uri = "memo://unit/handoff"
+    holder: concurrent.futures.Future = concurrent.futures.Future()
+    same_process_in_flight.register(memo_uri, holder)
+    polls = 0
+    second_poll_started = threading.Event()
+
+    def check_result():
+        nonlocal polls
+        polls += 1
+        if polls == 1:
+            holder.set_result(None)
+            return None
+        second_poll_started.set()
+        return "RESULT"
+
+    real_schedule = lease_waiter._schedule
+
+    def schedule_then_hold_for_another_worker(item, due):
+        real_schedule(item, due)
+        if not item.in_flight and threading.current_thread().name.startswith("mops-lease-poll"):
+            second_poll_started.wait(timeout=2)
+
+    monkeypatch.setattr(lease_waiter, "_schedule", schedule_then_hold_for_another_worker)
+
+    fut = lease_waiter.future_awaiting_lease(
+        memo_uri,
+        what="result",
+        check_result=check_result,
+        unwrap=lambda r: (r.lower(), None),
+        acquire_lease=_no_lease,
+        invoke_with_lease=_no_invoke,
+    )
+    assert fut.result(timeout=5) == ("result", None)

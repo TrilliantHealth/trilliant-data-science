@@ -2,20 +2,29 @@
 
 When submit() finds another process holding an invocation's lease, it registers the wait
 here and returns a pending future immediately, instead of parking its thread in a
-sleep/check loop. A single daemon thread polls every awaited invocation with exponential
-backoff; each poll either resolves the future with the other caller's now-existing
-result, takes over an expired lease (dispatching our own invocation on a fresh thread),
-or reschedules itself. When the lease holder is a thread in this same process, the
-waiter also subscribes to the holder's completion (see same_process_in_flight.py) and wakes the
-moment it settles, instead of waiting out the timed backoff.
+sleep/check loop. A scheduler daemon thread keeps the due times of all awaited invocations
+with exponential backoff and hands each due one to a small pool of poll workers. A poll
+either resolves the future with the other caller's now-existing result, takes over an
+expired lease (dispatching our own invocation on a fresh thread), or asks to be
+rescheduled. A slow storage read occupies one poll worker, so it delays polls of unrelated
+invocations only when every worker is busy: one blocked read leaves the other workers free,
+while as many blocked reads as workers stall the queue.
+
+Each invocation has at most one poll in flight. A wakeup that arrives during a poll is
+recorded and applied when that poll finishes, so it never runs two polls concurrently.
+When the lease holder is a thread in this same process, the waiter also subscribes to the
+holder's completion (see same_process_in_flight.py) and wakes the moment it settles,
+instead of waiting out the timed backoff.
 
 No future may ever be stranded: every failure path, including errors inside the poll
 itself, settles the future with an exception.
 """
 
 import concurrent.futures
+import contextvars
 import heapq
 import itertools
+import queue
 import threading
 import time
 import typing as ty
@@ -37,6 +46,7 @@ _LogAwaited = make_colorized_out(colorized(fg="white", bg="#800080"), out=logger
 _INITIAL_BACKOFF_S = 1.0
 _MAX_BACKOFF_S = 22.0
 _LOG_INTERVAL_S = 6 * _MAX_BACKOFF_S  # ~2 minutes between repeat 'still waiting' logs
+_POLL_WORKERS = 4
 
 R = ty.TypeVar("R")
 ValueAndMetadata = tuple[R, metadata.ResultMetadata | None]
@@ -100,7 +110,11 @@ class _AwaitedLease(ty.Generic[R]):
     backoff_s: float
     waiting_since: float
     next_log_at: float
+    context: contextvars.Context
     subscribed_holder: same_process_in_flight.Completes | None = None
+    in_flight: bool = False  # a poll for this item is queued or running
+    next_due: float | None = None  # due time of this item's live entry in _HEAP
+    wake_at: float | None = None  # earliest wakeup requested while a poll was in flight
 
 
 def _settle(do_settle: ty.Callable[[], None]) -> None:
@@ -144,17 +158,26 @@ _HEAP: list[tuple[float, int, _AwaitedLease]] = []
 _HEAP_LOCK = threading.Lock()
 _ITEM_ADDED = threading.Event()
 _HEAP_TIEBREAKER = itertools.count()  # _AwaitedLease itself is not orderable
+_POLL_QUEUE: "queue.SimpleQueue[_AwaitedLease]" = queue.SimpleQueue()
 
 
-def _schedule(item: _AwaitedLease, delay_s: float) -> None:
+def _schedule(item: _AwaitedLease, due: float) -> None:
+    """`due` is a time.monotonic() value. Keeps at most one live heap entry per item: an
+    earlier request replaces a later one, and a later request is dropped."""
     with _HEAP_LOCK:
-        heapq.heappush(_HEAP, (time.monotonic() + delay_s, next(_HEAP_TIEBREAKER), item))
+        if item.in_flight:
+            item.wake_at = due if item.wake_at is None else min(item.wake_at, due)
+            return
+        if item.next_due is not None and item.next_due <= due:
+            return
+        item.next_due = due
+        heapq.heappush(_HEAP, (due, next(_HEAP_TIEBREAKER), item))
     _ITEM_ADDED.set()
 
 
 def _subscribe_in_process(item: _AwaitedLease) -> None:
     item.subscribed_holder = same_process_in_flight.subscribe(
-        item.memo_uri, item.subscribed_holder, lambda: _schedule(item, 0.0)
+        item.memo_uri, item.subscribed_holder, lambda: _schedule(item, time.monotonic())
     )
 
 
@@ -201,8 +224,8 @@ def _poll(item: _AwaitedLease) -> float | None:
 
 def _poll_and_reschedule(item: _AwaitedLease) -> None:
     try:
-        delay_s = _poll(item)
-    except BaseException as e:  # noqa: B036 - SystemExit must not kill the daemon
+        delay_s = item.context.run(_poll, item)
+    except BaseException as e:  # noqa: B036 - SystemExit must not kill the worker
         # e.g. a network failure during check/acquire. Fail the future, exactly as the
         # pre-3.25 blocking wait raised out of submit().
         exc = e
@@ -210,10 +233,32 @@ def _poll_and_reschedule(item: _AwaitedLease) -> None:
             "Error while awaiting the lease for %s; failing the invocation future.", item.memo_uri
         )
         _settle(lambda: item.outer.set_exception(exc))
+        delay_s = None
+
+    with _HEAP_LOCK:
+        item.in_flight = False
+        wake_at, item.wake_at = item.wake_at, None
+
+    if delay_s is None:  # settled, taken over, or cancelled: nothing more to poll
         return
 
-    if delay_s is not None:
-        _schedule(item, delay_s)
+    due = time.monotonic() + delay_s
+    _schedule(item, due if wake_at is None else min(due, wake_at))
+
+
+def _dispatch_due() -> None:
+    while True:
+        with _HEAP_LOCK:
+            if not _HEAP or _HEAP[0][0] > time.monotonic():
+                return
+
+            due, _, item = heapq.heappop(_HEAP)
+            if item.next_due != due:  # superseded by an earlier entry for this item
+                continue
+
+            item.next_due = None
+            item.in_flight = True
+        _POLL_QUEUE.put(item)
 
 
 def _waiter_daemon() -> None:
@@ -230,18 +275,19 @@ def _waiter_daemon() -> None:
             _ITEM_ADDED.clear()  # a new item may be due sooner - re-evaluate.
             continue
 
-        while True:
-            with _HEAP_LOCK:
-                if not _HEAP or _HEAP[0][0] > time.monotonic():
-                    break
+        _dispatch_due()
 
-                _, _, item = heapq.heappop(_HEAP)
-            _poll_and_reschedule(item)
+
+def _poll_worker() -> None:
+    while True:
+        _poll_and_reschedule(_POLL_QUEUE.get())
 
 
 @cache.locking
 def _ensure_daemon() -> None:
     threading.Thread(target=_waiter_daemon, daemon=True, name="mops-lease-waiter").start()
+    for n in range(_POLL_WORKERS):
+        threading.Thread(target=_poll_worker, daemon=True, name=f"mops-lease-poll-{n}").start()
 
 
 def future_awaiting_lease(
@@ -273,6 +319,7 @@ def future_awaiting_lease(
         backoff_s=_INITIAL_BACKOFF_S,
         waiting_since=now,
         next_log_at=now + _LOG_INTERVAL_S,
+        context=contextvars.copy_context(),
     )
     _LogAwaited(
         f"{what} for {memo_uri} does not exist, but the lease is held by another caller."
@@ -280,5 +327,5 @@ def future_awaiting_lease(
     )
     _ensure_daemon()
     _subscribe_in_process(item)
-    _schedule(item, item.backoff_s)
+    _schedule(item, now + item.backoff_s)
     return item.outer
