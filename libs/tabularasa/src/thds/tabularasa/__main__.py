@@ -912,12 +912,12 @@ class ReferenceDataManager:
             assert len(paths) == 1
             if link_build:
                 local_cache_path = paths[0].local_path
-                if sync_data.local_file_exists:
-                    self.logger.warning(f"Removing existing file {sync_data.local_path}")
-                    sync_data.local_path.unlink()
                 self.logger.info(f"Linking downloaded file to local build file {sync_data.local_path}")
                 sync_data.local_path.parent.mkdir(parents=True, exist_ok=True)
-                link.link(local_cache_path, sync_data.local_path)
+
+                # `link` replaces atomically; unlinking first would hide the file from concurrent readers
+                return bool(link.link(local_cache_path, sync_data.local_path))
+
             return True
 
     def sync_blob_store(

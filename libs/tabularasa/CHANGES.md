@@ -1,3 +1,7 @@
+### 0.16.1
+
+- Syncing blobs down replaces an existing local data file atomically.
+
 ## 0.16.0
 
 - Generated per-table SQLite loaders subclass the new `sqlite_util.AttrsSQLiteTableLoader`, which gives
