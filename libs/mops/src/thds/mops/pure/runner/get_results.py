@@ -2,6 +2,7 @@ import concurrent.futures
 import typing as ty
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 
 from thds.core import cache, concurrency, futures, log
@@ -12,7 +13,7 @@ from ..core import metadata as metadata_mod
 from ..core.types import NoResultAfterShimSuccess
 from ..tools import console
 from ..tools.summarize import run_summary
-from . import types
+from . import cancellation, types
 
 
 class ResultAndInvocationType(ty.NamedTuple):
@@ -149,6 +150,39 @@ class PostShimResultGetter(ty.Generic[T]):
                     logger.exception("Failed to release lease after shim result retrieval.")
 
 
+def _exception_of(future: futures.PFuture) -> BaseException | None:
+    try:
+        return future.exception()
+    except BaseException as cancelled:  # noqa: B036 - a cancelled future raises here
+        return cancelled
+
+
+def _report_and_release(
+    release_lease: ty.Callable[[], None],
+    memo_uri: str,
+    attempt_id: str,
+    error: BaseException | None,
+) -> None:
+    try:
+        if error is not None and memo_uri:
+            console.emit(
+                console.failed(
+                    memo_uri,
+                    attempt_id=attempt_id,
+                    at=datetime.now(tz=timezone.utc),
+                    error=f"{type(error).__name__}: {error}",
+                )
+            )
+            # this is where a dead pod surfaces: the shim future fails, or completes with no
+            # result written, and no remote is left to report either. The invocation would
+            # otherwise sit in `invoked` for the rest of the run.
+    finally:
+        try:
+            release_lease()
+        except Exception:
+            logger.exception("Failed to release lease after failed or cancelled work.")
+
+
 def _release_lease_on_failure(
     release_lease: ty.Callable[[], None],
     shim_future: futures.PFuture,
@@ -158,34 +192,20 @@ def _release_lease_on_failure(
     """The chained result getter (whose finally releases the lease) only runs when the
     shim future succeeds. A failed or cancelled shim future would otherwise leave the
     lease maintained until process exit - never expiring, so every retry of the
-    invocation (including this process's own) would wait on it forever."""
-    error = ""
-    try:
-        exc = shim_future.exception()
-        error = f"{type(exc).__name__}: {exc}" if exc is not None else ""
-    except BaseException as cancelled:  # noqa: B036 - cancellation also means the getter never runs
-        error = f"{type(cancelled).__name__}: {cancelled}"
+    invocation (including this process's own) would wait on it forever.
 
-    if not error:
+    Work that is still running after a cancel keeps the lease until it ends."""
+    error = _exception_of(shim_future)
+    if error is None:
         return
 
-    if memo_uri:
-        console.emit(
-            console.failed(
-                memo_uri,
-                attempt_id=attempt_id,
-                at=datetime.now(tz=timezone.utc),
-                error=error,
-            )
-        )
-        # this is where a dead pod surfaces: the shim future fails, or completes with no
-        # result written, and no remote is left to report either. The invocation would
-        # otherwise sit in `invoked` for the rest of the run.
+    report_and_release = partial(_report_and_release, release_lease, memo_uri, attempt_id)
+    if isinstance(error, cancellation.CancelledWhileRunning):
+        error.on_work_ended(lambda work: report_and_release(_exception_of(work)))
+        logger.warning("%s - its lease is held until it ends: %s", error, memo_uri)
+        return
 
-    try:
-        release_lease()
-    except Exception:
-        logger.exception("Failed to release lease after failed shim future.")
+    report_and_release(error)
 
 
 def lease_maintaining_future(

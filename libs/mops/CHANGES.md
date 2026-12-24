@@ -1,3 +1,11 @@
+### 3.38.202612232116
+
+- Fixed: cancelling an invocation whose Kubernetes Job cannot be deleted no longer lets another caller
+  launch the same work while that Job runs. The caller's future is still cancelled, and the lease is held
+  until the Job ends.
+- Added `k8s.jobs.request_job_deletion`, which tells a Job that was already gone from one that Kubernetes
+  did not delete, and `CancelledWhileRunning` for shims whose cancelled work may still be running.
+
 ### 3.38.20261222
 
 - Fixed: reading a slow result no longer delays other calls that are waiting on a lease in the same

@@ -65,6 +65,12 @@ an exception after it discovers that no result has been written.
 If returning a `PFuture`, the Shim implementation must properly resolve the `PFuture` when
 complete, or else the user code will never return.
 
+A `PFuture` may also have a `cancel()` method. If it cannot stop the underlying job, it should resolve
+the `PFuture` with a `CancelledWhileRunning` exception from
+link:../src/thds/mops/pure/runner/cancellation.py[`runner/cancellation.py`], whose
+`on_work_ended` registers a callback for when the job ends. The runner holds the
+link:./invocation_leases.adoc[lease] until then.
+
 Making the `PFuture` itself picklable so that it is compatible with application-level use
 of multiprocessing in order to manage very large quantities of function invocations is an
 ideal scenario. Our Kubernetes shim does this and uses the Job name to track the

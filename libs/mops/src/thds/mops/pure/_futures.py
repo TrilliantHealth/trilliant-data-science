@@ -115,7 +115,10 @@ class MopsFuture(ty.Generic[R]):
         for k8s deletes the Job). Tri-state: True (cancelled), False (couldn't -
         already done/raced), None (the inner doesn't support cancellation, e.g.
         a memo hit or a synchronous shim). The public home for cancellation
-        because a caller already holds the concrete `MopsFuture`."""
+        because a caller already holds the concrete `MopsFuture`.
+
+        Cancellation settles this future in this process only. A copy pickled to
+        another process, before or after the cancel, follows the work itself."""
         return futures.try_cancel(self._inner)
 
     def done(self) -> bool:

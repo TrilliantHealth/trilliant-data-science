@@ -1,3 +1,10 @@
+### 1.59.20261222
+
+- Fixed: cancelling a chained future wakes `concurrent.futures.as_completed` and `wait` even if its inner
+  future has not reported the cancellation yet.
+- Fixed: cancelling a chained future whose inner future has just finished delivers that outcome, rather
+  than skipping its translation function.
+
 ### 1.59.20261214
 
 - New: `calgitver.clean_calgitver(strict=True)` reads Git on every call, ignoring the `CALGITVER`

@@ -1,4 +1,5 @@
 import concurrent.futures
+import time
 import typing as ty
 
 from thds.core import futures
@@ -134,6 +135,39 @@ def test_chained_future_cancel_true_settles_outer():
     assert inner.cancel_called
     assert outer.cancelled()
     assert outer.done()
+
+
+def test_chained_future_cancel_wakes_stdlib_waiters():
+    # The inner settles nothing, so only the cancel itself can wake the waiter.
+    outer = futures.chain_futures(_FakeCancellable(True), futures.identity)
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        waiting = pool.submit(lambda: list(concurrent.futures.as_completed([outer], timeout=5)))
+        while not outer._waiters:
+            assert not waiting.done()
+            time.sleep(0.001)
+
+        assert outer.cancel() is True
+        assert waiting.result(timeout=5) == [outer]
+
+    assert outer.cancel() is True  # a repeated cancel does not notify twice
+    assert list(concurrent.futures.as_completed([outer], timeout=1)) == [outer]
+
+
+def test_chained_future_cancel_delivers_an_outcome_the_inner_already_has():
+    class _CancelAlwaysWorks(concurrent.futures.Future):
+        def cancel(self) -> bool:
+            return True
+
+    inner = _CancelAlwaysWorks()
+    cancel_results = list[bool]()
+    inner.add_done_callback(lambda _: cancel_results.append(outer.cancel()))
+    # registered before the chain, so it cancels before the outcome reaches the outer.
+    outer = futures.chain_futures(inner, lambda n: n + 1)
+
+    inner.set_result(1)
+
+    assert cancel_results == [True]
+    assert outer.result(timeout=1) == 2
 
 
 def test_chained_future_cancel_false_when_inner_uncancellable():

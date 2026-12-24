@@ -45,12 +45,12 @@ class EmptyJobReadError(Exception):
     pass
 
 
-READ_ERRORS = (
+_API_ERRORS = (
     client.exceptions.ApiException,
     urllib3.exceptions.HTTPError,
     kubernetes.config.ConfigException,
-    EmptyJobReadError,
 )
+READ_ERRORS = (*_API_ERRORS, EmptyJobReadError)
 
 
 @k8s_sdk_retry(max_retries=2)
@@ -83,7 +83,39 @@ def job_was_deleted(job_name: str, target: ty.Optional[K8sTarget] = None) -> boo
     return _JOB_SOURCE.was_deleted(job_name, target=target)
 
 
+class JobDeletion(ty.NamedTuple):
+    deleted: bool
+    refusal: Exception | None = None
+    """Set if the Job may still be running. None if it was deleted or was already gone."""
+
+
 @k8s_sdk_retry()
+def _delete_job(job_name: str, target: K8sTarget) -> JobDeletion:
+    try:
+        _batch_api(target).delete_namespaced_job(
+            name=job_name, namespace=target.namespace, propagation_policy="Foreground"
+        )
+        logger.info(f"Deleted job {target}/{job_name}")
+        return JobDeletion(True)
+    except client.exceptions.ApiException as e:
+        if e.status == 404:
+            logger.info(f"Job {target}/{job_name} already gone; nothing to delete")
+            return JobDeletion(False)
+
+        logger.exception(f"Failed to delete job {target}/{job_name}; the pod will run to completion")
+        return JobDeletion(False, e)
+
+
+def request_job_deletion(job_name: str, target: ty.Optional[K8sTarget] = None) -> JobDeletion:
+    """`delete_job`, for a caller that must tell a Job already gone from one not deleted."""
+    target = target or resolve_target()
+    try:
+        return _delete_job(job_name, target)
+    except _API_ERRORS as e:
+        logger.exception(f"Could not ask Kubernetes to delete job {target}/{job_name}")
+        return JobDeletion(False, e)
+
+
 def delete_job(job_name: str, target: ty.Optional[K8sTarget] = None) -> bool:
     """Delete a Job, cascading to its pod(s). Returns True if the Job was
     deleted, False if it couldn't be - for ANY reason. `propagation_policy=
@@ -95,25 +127,12 @@ def delete_job(job_name: str, target: ty.Optional[K8sTarget] = None) -> bool:
     must be infallible from the caller's view. mops does not try to classify the
     many ways the shim's delete can fail (forbidden, throttled, API-server down,
     admission webhook, ...) into a raise-vs-return taxonomy - any failure to
-    effect the delete collapses to False. The distinction the caller never gets
-    here is instead preserved in the logs: a 404 (Job already gone) is the one
+    effect the delete collapses to False. `request_job_deletion` returns the
+    distinction, and the logs preserve it: a 404 (Job already gone) is the one
     expected non-success and logs quietly; everything else logs with a full
     stack trace so nothing is swallowed silently (e.g. a 403 = the orchestrator
     SA lacks `delete` on jobs.batch, an RBAC gap worth fixing)."""
-    target = target or resolve_target()
-    try:
-        _batch_api(target).delete_namespaced_job(
-            name=job_name, namespace=target.namespace, propagation_policy="Foreground"
-        )
-        logger.info(f"Deleted job {target}/{job_name}")
-        return True
-    except client.exceptions.ApiException as e:
-        if e.status == 404:
-            logger.info(f"Job {target}/{job_name} already gone; nothing to delete")
-            return False
-
-        logger.exception(f"Failed to delete job {target}/{job_name}; the pod will run to completion")
-        return False
+    return request_job_deletion(job_name, target).deleted
 
 
 # https://github.com/kubernetes/kubernetes/issues/68712#issuecomment-514008330

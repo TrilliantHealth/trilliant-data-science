@@ -4,6 +4,7 @@ callback on the shim future."""
 
 import concurrent.futures
 import pickle
+import time
 from functools import partial
 
 import pytest
@@ -11,6 +12,8 @@ import pytest
 from thds.core import futures
 from thds.mops.pure.core.lease import maintain
 from thds.mops.pure.core.types import NoResultAfterShimSuccess
+from thds.mops.pure.runner import get_results
+from thds.mops.pure.runner.cancellation import CancelledWhileRunning
 from thds.mops.pure.runner.get_results import PostShimResultGetter, lease_maintaining_future
 
 
@@ -37,6 +40,10 @@ def _getter(memo_uri: str) -> PostShimResultGetter:
     return PostShimResultGetter(memo_uri, partial(_should_not_unwrap))
 
 
+def _raise_permission_error(*args, **kwargs):
+    raise PermissionError("read-only")
+
+
 def _should_not_unwrap(*args):
     raise AssertionError("result unwrapping should not be reached in these tests")
 
@@ -60,6 +67,61 @@ def test_cancelled_shim_future_releases_the_lease():
 
     lease_maintaining_future(fake_lease, _getter("memo://unit/cancelled-shim"), shim_future)
     assert shim_future.cancel()
+    assert fake_lease.released == 1
+
+
+def test_lease_is_renewed_while_cancelled_work_still_runs(monkeypatch):
+    monkeypatch.setattr(maintain, "MAINTAIN_LEASES", lambda: True)  # undo the autouse fixture
+
+    class _ShortLease(_FakeLease):
+        writer_id = "cancelled-while-running"
+        expire_s = 0.02
+        renewed = 0
+
+        def maintain(self) -> None:
+            self.renewed += 1
+
+    lease = _ShortLease()
+    shim_future: concurrent.futures.Future = concurrent.futures.Future()
+    work_ended: concurrent.futures.Future = concurrent.futures.Future()
+    lease_maintaining_future(lease, _getter("memo://unit/still-running"), shim_future)
+
+    shim_future.set_exception(CancelledWhileRunning("cancelled", work_ended.add_done_callback))
+    renewed_at_cancel = lease.renewed
+    deadline = time.monotonic() + 5
+    while lease.renewed < renewed_at_cancel + 3:
+        assert time.monotonic() < deadline, "the lease is no longer renewed"
+        time.sleep(0.01)
+    assert lease.released == 0
+
+    work_ended.set_result(True)
+    assert lease.released == 1
+
+
+def test_lease_is_released_when_reporting_the_failure_raises(monkeypatch):
+    monkeypatch.setattr(get_results.console, "emit", _raise_permission_error)
+    fake_lease = _FakeLease()
+    shim_future: concurrent.futures.Future = concurrent.futures.Future()
+    work_ended: concurrent.futures.Future = concurrent.futures.Future()
+    lease_maintaining_future(fake_lease, _getter("memo://unit/report-raises"), shim_future)
+
+    shim_future.set_exception(CancelledWhileRunning("cancelled", work_ended.add_done_callback))
+    work_ended.set_exception(RuntimeError("the Job failed"))
+
+    assert fake_lease.released == 1
+
+
+def test_lease_is_released_when_logging_the_refused_cancel_raises(monkeypatch):
+    monkeypatch.setattr(get_results.logger, "warning", _raise_permission_error)
+    fake_lease = _FakeLease()
+    shim_future: concurrent.futures.Future = concurrent.futures.Future()
+    work_ended: concurrent.futures.Future = concurrent.futures.Future()
+    lease_maintaining_future(fake_lease, _getter("memo://unit/log-raises"), shim_future)
+
+    shim_future.set_exception(CancelledWhileRunning("cancelled", work_ended.add_done_callback))
+    assert fake_lease.released == 0
+
+    work_ended.set_result(True)
     assert fake_lease.released == 1
 
 

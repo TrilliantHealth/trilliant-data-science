@@ -94,6 +94,11 @@ immediately. This is mostly useful as a debugging indication that the orchestrat
 until runtime shim exit, since (in successful cases) the presence of a `result` payload will mean that no other
 orchestrator will ever even attempt to acquire the lease.
 
+Cancelling an invocation also releases its lease, once the underlying work is gone. If Kubernetes does
+not delete the Job (for example, because the orchestrator lacks permission), the caller's future is still
+cancelled, but the orchestrator keeps the lease until the Job succeeds, fails or no longer exists. Other
+callers of the same invocation wait for that Job instead of launching a second one.
+
 ## Known Limitations
 
 ### Delayed remote maintenance + dying orchestrators

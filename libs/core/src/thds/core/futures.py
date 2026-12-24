@@ -305,20 +305,30 @@ class _ChainedFuture(concurrent.futures.Future, ty.Generic[R1]):
         both `None` (inner not cancellable) and `False` (tried, couldn't)
         collapse to `False`.
 
-        When the inner is actually cancelled, the done-callback that normally
-        copies its result onto this outer (registered by `chain_futures`) will
-        never fire with a real result - so we must move this outer to a terminal
-        state, or `as_completed` (and any `.result()` waiter) would block forever
-        on a `set_result` that never comes. `super().cancel()` (the parent
-        `Future.cancel()`) transitions the still-PENDING outer to CANCELLED,
-        which `as_completed` treats as done. If the inner's work races and that
+        If the inner has settled, its done-callback (registered by `chain_futures`)
+        delivers that outcome to this outer, possibly from another thread after this
+        returns. Settling the outer here would skip `translate_future`, which may have
+        cleanup to do.
+
+        If the inner was cancelled without settling, that callback may never run, so
+        we must move this outer to a terminal state, or `as_completed` (and any
+        `.result()` waiter) would block forever on a `set_result` that never comes. `super().cancel()` (the parent
+        `Future.cancel()`) transitions the still-PENDING outer to CANCELLED, and
+        `set_running_or_notify_cancel` wakes `as_completed` and `wait`, which do
+        not treat CANCELLED alone as done. If the inner's work races and that
         callback fires anyway, it finds this outer already terminal and no-ops
         rather than erroring (it guards on `done()`)."""
         if not try_cancel(self._inner_future):
             return False
 
+        if self._inner_future.done():
+            return True
+
         # Inner work is gone; settle the outer so waiters don't hang.
         super().cancel()
+        with self._condition:  # reentrant, so no concurrent cancel can notify after the check
+            if self._state == concurrent.futures._base.CANCELLED:
+                self.set_running_or_notify_cancel()
         return True
 
 

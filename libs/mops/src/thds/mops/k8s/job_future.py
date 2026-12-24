@@ -1,17 +1,18 @@
 import threading
 import typing as ty
-from concurrent.futures import CancelledError, InvalidStateError
+from concurrent.futures import CancelledError, Future, InvalidStateError
+from functools import partial
 
 from kubernetes import client
 
 from thds.core import futures, log
 from thds.termtool.colorize import colorized
 
+from ..pure.runner.cancellation import CancelledWhileRunning
 from . import config, counts, job_failure, uncertain_future
 from .job_failure import K8sJobFailedError
 from .jobs import (
     READ_ERRORS,
-    delete_job,
     get_job,
     is_job_failed,
     is_job_succeeded,
@@ -19,6 +20,7 @@ from .jobs import (
     job_source,
     job_was_deleted,
     read_job,
+    request_job_deletion,
 )
 from .target import K8sTarget, resolve_target
 
@@ -161,60 +163,78 @@ def _check_seen_job_without_news(
     return _interpret_fetched_job(job_name, target, fetched, True, time_since_last_seen)
 
 
+def _settle_as_cancelled(future: futures.PFuture[bool], cancelled: CancelledError) -> None:
+    if not future.done():
+        try:
+            future.set_exception(cancelled)
+        except InvalidStateError:
+            pass  # completed between the check and the settle - the completion wins
+
+
 class _CancellableJobFuture(futures.PFuture[bool]):
     """Wraps the watch-driven completion future so it can also cancel the Job.
 
-    The watch loop still resolves the inner future (every PFuture method here
-    delegates to it, including `add_done_callback`, so the result-delivery path
-    is unchanged). What this adds is `cancel()` -> delete the k8s Job, which is
+    The watch loop resolves `_job_ended`, which resolves `_outcome`, the future the
+    caller sees. They differ only after a refused cancel: the caller's outcome is
+    settled while the watch still waits for the Job to end.
+
+    What this adds is `cancel()` -> delete the k8s Job, which is
     what lets cancellation travel down the future chain
     (`MopsFuture.cancel()` -> `_ChainedFuture` -> `LazyFuture` -> here). The Job
     name + target stay closed over in this layer; nothing above ever sees
     them."""
 
     def __init__(self, inner: futures.PFuture[bool], job_name: str, target: K8sTarget) -> None:
-        self._inner = inner
+        self._job_ended = inner
+        self._outcome = Future[bool]()
+        inner.add_done_callback(partial(futures.translate_done, self._outcome, futures.identity))
         self._job_name = job_name
         self._target = target
 
     def cancel(self) -> bool:
-        """Delete the Job (cascading to its pod), then settle the completion
-        future as cancelled so its done-callbacks (invocation-lease release
-        among them) fire now - a deleted Job never reaches a terminal state,
-        so the watch loop would never settle it. A future the Job's own
-        completion already settled is left alone: the completion wins. True
-        if deleted, False if it was already gone - matching the chain's
-        tri-state where this layer can always give a definite bool (a k8s Job
-        is always deletable-or-absent)."""
-        deleted = delete_job(self._job_name, self._target)
-        if not self._inner.done():
-            try:
-                self._inner.set_exception(CancelledError(f"Job {self._job_name} was cancelled"))
-            except InvalidStateError:
-                pass  # completed between the check and the settle - the completion wins
+        """Delete the Job (cascading to its pod), then settle the caller's
+        outcome as cancelled, whether or not the delete worked. A future the Job's
+        own completion already settled is left alone: the completion wins. True
+        if deleted, False if it was already gone or Kubernetes did not delete it.
 
-        return deleted
+        If the Job is gone, the watch's future is settled too, because a deleted
+        Job never reaches a terminal state and the watch loop would never settle
+        it. If the Job may still be running, the watch keeps waiting for it, and
+        the outcome is a CancelledWhileRunning."""
+        deletion = request_job_deletion(self._job_name, self._target)
+        if deletion.refusal is None:
+            _settle_as_cancelled(self._job_ended, CancelledError(f"Job {self._job_name} was cancelled"))
+        else:
+            cancelled = CancelledWhileRunning(
+                f"Job {self._job_name} was cancelled, but Kubernetes did not delete it"
+                " and it may still be running",
+                on_work_ended=self._job_ended.add_done_callback,
+            )
+            cancelled.__cause__ = deletion.refusal
+            _settle_as_cancelled(self._outcome, cancelled)
+
+        return deletion.deleted
 
     def running(self) -> bool:
-        return self._inner.running()
+        return self._outcome.running()
 
     def done(self) -> bool:
-        return self._inner.done()
+        return self._outcome.done()
 
     def result(self, timeout: ty.Optional[float] = None) -> bool:
-        return self._inner.result(timeout)
+        return self._outcome.result(timeout)
 
     def exception(self, timeout: ty.Optional[float] = None) -> ty.Optional[BaseException]:
-        return self._inner.exception(timeout)
+        return self._outcome.exception(timeout)
 
     def add_done_callback(self, fn: ty.Callable[["futures.PFuture[bool]"], None]) -> None:
-        self._inner.add_done_callback(fn)
+        self._outcome.add_done_callback(fn)
 
     def set_result(self, result: bool) -> None:
-        self._inner.set_result(result)
+        self._job_ended.set_result(result)
 
     def set_exception(self, exception: BaseException) -> None:
-        self._inner.set_exception(exception)
+        self._job_ended.set_exception(exception)
 
 
 def make_job_completion_future(
