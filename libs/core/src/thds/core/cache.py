@@ -90,7 +90,7 @@ def _locking_factory(
 ) -> ty.Callable[[ty.Callable[_P, _R]], ty.Callable[_P, _R]]:
     def decorator(func: ty.Callable[_P, _R]) -> ty.Callable[_P, _R]:
         cache: ty.MutableMapping[HashedTuple, _R] = make_cache()
-        keys_to_func_locks: ty.Dict[HashedTuple, proto.ContextManager] = {}
+        in_flight: dict[HashedTuple, tuple[proto.ContextManager, int]] = {}
         hits = misses = 0
         bound_hashkey = make_bound_hashkey(func)
         sentinel = ty.cast(_R, object())  # unique object used to signal cache misses
@@ -105,24 +105,32 @@ def _locking_factory(
                 hits += 1
                 return maybe_value
 
-            if key not in keys_to_func_locks:
+            # Count waiters too. Eviction or a clear can cause another miss while they wait.
+            with cache_lock:
+                if key in in_flight:
+                    func_lock, users = in_flight[key]
+                else:
+                    func_lock, users = make_func_lock(key), 0
+                in_flight[key] = func_lock, users + 1
+
+            try:
+                with func_lock:
+                    maybe_value = cache.get(key, sentinel)
+                    if maybe_value is not sentinel:
+                        hits += 1
+                        return maybe_value
+
+                    misses += 1
+                    result = func(*args, **kwargs)
+                    cache[key] = result
+                    return result
+            finally:
                 with cache_lock:
-                    if key not in keys_to_func_locks:  # pragma: no cover
-                        # just here to guard against a potential race condition
-                        keys_to_func_locks[key] = make_func_lock(key)
-
-            with keys_to_func_locks[key]:
-                maybe_value = cache.get(key, sentinel)
-                if maybe_value is not sentinel:
-                    hits += 1
-                    return maybe_value
-
-                misses += 1
-                result = func(*args, **kwargs)
-                cache[key] = result
-
-            keys_to_func_locks.pop(key, None)  # this allows for the use of reentrant locks
-            return result
+                    _, users = in_flight[key]
+                    if users == 1:
+                        del in_flight[key]
+                    else:
+                        in_flight[key] = func_lock, users - 1
 
         def cache_info() -> _CacheInfo:
             # concurrent usage of cached function may result in incorrect hit and miss counts
@@ -136,7 +144,6 @@ def _locking_factory(
             nonlocal hits, misses
             with cache_lock:
                 cache.clear()
-                keys_to_func_locks.clear()
                 hits = misses = 0
 
         wrapper.cache_info = cache_info  # type: ignore[pyrefly:missing-attribute]

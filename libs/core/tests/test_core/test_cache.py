@@ -1,7 +1,10 @@
 import random
 import time
 from concurrent.futures import ThreadPoolExecutor
-from threading import RLock
+from threading import Event, Lock, RLock
+from unittest.mock import Mock
+
+import pytest
 
 from thds.core import cache
 
@@ -164,3 +167,46 @@ def test_locking_bounded_cache_is_still_single_flight() -> None:
         list(exc.map(slow, [7] * 8))
 
     assert invocations == 1
+
+
+@pytest.mark.parametrize(
+    "clear_cache",
+    [pytest.param(False, id="two-misses"), pytest.param(True, id="third-miss-after-clear")],
+)
+def test_locking_keeps_lock_until_last_caller_finishes(clear_cache: bool) -> None:
+    registered = Event()
+    resume = Event()
+    lock = Lock()
+    make_func_lock = Mock(side_effect=lambda _key: Lock())
+
+    class PauseFirstCaller:
+        def __enter__(self) -> None:
+            lock.acquire()
+
+        def __exit__(self, *exc: object, **kwargs: object) -> None:
+            first = not registered.is_set()
+            registered.set()
+            lock.release()
+            if first:
+                assert resume.wait(5)
+
+    @cache.locking(cache_lock=PauseFirstCaller(), make_func_lock=make_func_lock)
+    def build() -> object:
+        return object()
+
+    # Finish a second miss between the first caller's registration and its use of the lock.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(build)
+        try:
+            assert registered.wait(5)
+            expected = build()
+            if clear_cache:
+                build.clear_cache()  # type: ignore[pyrefly:missing-attribute]
+                # Force a third miss while the first caller still needs the original lock.
+                rebuilt = build()
+                assert rebuilt is not expected
+                expected = rebuilt
+        finally:
+            resume.set()
+        assert first.result() is expected
+        make_func_lock.assert_called_once()

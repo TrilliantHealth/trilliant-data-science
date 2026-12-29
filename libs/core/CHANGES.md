@@ -1,3 +1,7 @@
+### 1.59.20261223
+
+- Fix a `KeyError` in `cache.locking` when concurrent callers miss the same key.
+
 ### 1.59.20261222
 
 - Fixed: cancelling a chained future wakes `concurrent.futures.as_completed` and `wait` even if its inner
