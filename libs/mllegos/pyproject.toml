@@ -32,6 +32,7 @@ dev = [
     "pytest-mock~=3.10",
     "pandas-stubs",
     "shap",
+    "thds.mllegos[parquet,pyecharts,sklearn,skopt]",
     "xgboost",  # exercises the shap xgboost compat shim
 ]
 
@@ -44,6 +45,9 @@ exclude-newer = "7 days"
 
 [tool.uv.sources]
 thds-core = { path = "../../libs/core", editable = true }
+
+[tool.mono]
+no_extras = true
 
 # TOOLING CONFIG
 [tool.coverage.paths]

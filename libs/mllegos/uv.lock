@@ -1676,6 +1676,7 @@ dev = [
     { name = "pytest-mock" },
     { name = "shap", version = "0.51.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "shap", version = "0.52.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "thds-mllegos", extra = ["parquet", "pyecharts", "sklearn", "skopt"] },
     { name = "xgboost", version = "3.2.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "xgboost", version = "3.4.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
@@ -1705,6 +1706,7 @@ dev = [
     { name = "pytest-cov", specifier = "~=4.0" },
     { name = "pytest-mock", specifier = "~=3.10" },
     { name = "shap" },
+    { name = "thds-mllegos", extras = ["parquet", "pyecharts", "sklearn", "skopt"] },
     { name = "xgboost" },
 ]
 
